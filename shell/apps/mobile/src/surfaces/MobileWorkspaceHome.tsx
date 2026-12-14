@@ -23,7 +23,9 @@ import IconX from "@tabler/icons-react-native/IconX";
 import { CommonSwarmWordmark } from "../upstream-shims/components/CommonSwarmWordmark.tsx";
 import { useCommonSwarmAuth } from "../upstream-shims/features/cloud/CloudAuthProvider.tsx";
 import { resolveMobileTabBadges, type MobileFeedListItem } from "../lib/mobile-surfaces-model.ts";
-import { groupAgentRows, type InboxRow, type InboxTarget } from "../lib/mobile-inbox.ts";
+import {
+  groupAgentRows, sameThreadBinding, type InboxRow, type InboxTarget, type ThreadOpenAttempt,
+} from "../lib/mobile-inbox.ts";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
 
 export interface DirectoryProps {
@@ -61,7 +63,7 @@ export function MobileWorkspaceHome(
     onDm: (target: InboxTarget) => void;
     openingDm: boolean;
     discovering: boolean;
-    pendingEnvironmentId?: string;
+    threadAttempt: ThreadOpenAttempt | null;
     onCreate: (name: string) => Promise<void>;
     onRefresh: () => void;
     refreshing: boolean;
@@ -129,13 +131,16 @@ export function MobileWorkspaceHome(
     (state?.error && !state.listsLoaded ? "Could not load this workspace." : null);
   const feed = (item: MobileFeedListItem | InboxRow) => {
     const channel = "isPrivate" in item;
-    const connecting =
+    const selected =
       !channel &&
       item.target.kind === "thread" &&
-      item.target.binding.environmentId === props.pendingEnvironmentId;
+      props.threadAttempt && sameThreadBinding(item.target.binding, props.threadAttempt.binding);
+    const retry = selected && props.threadAttempt?.failed;
+    const connecting = selected && !retry;
+    const status = channel ? null : retry && item.detail === "Connecting" ? "Unavailable" : item.detail;
     const detail = channel
       ? null
-      : [!agents && item.computer?.label, connecting ? "Connecting" : item.detail]
+      : [!agents && item.computer?.label, connecting ? "Connecting" : status]
           .filter(Boolean)
           .join(" · ");
     const Icon = channel && item.isPrivate ? IconLock : IconHash;
@@ -175,7 +180,9 @@ export function MobileWorkspaceHome(
             </Text>
           ) : null}
         </View>
-        {connecting ? (
+        {retry ? (
+          <Text style={styles.accent}>Retry</Text>
+        ) : connecting ? (
           <ActivityIndicator color="#d6f25c" />
         ) : item.unreadCount > 0 ? (
           <Text style={styles.count}>{item.unreadCount}</Text>

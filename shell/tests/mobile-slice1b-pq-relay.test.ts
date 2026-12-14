@@ -778,6 +778,7 @@ async function exerciseMobileRelay(t: TestContext, mode: "fresh" | "restored" | 
   const commandCalls: string[] = [];
   const activeId = "55555555-5555-4555-8555-555555555555";
   const retiredId = "55555555-5555-4555-8555-555555555556";
+  const previousId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbf112";
   const releaseRoster = Promise.withResolvers<void>();
   const enrolling = Promise.withResolvers<{ pending: Promise<void> }>();
   const firstDirectory = Promise.withResolvers<MobileStockDirectoryStatus>();
@@ -823,6 +824,19 @@ async function exerciseMobileRelay(t: TestContext, mode: "fresh" | "restored" | 
         return {
           devices: [
             {
+              device_id: previousId,
+              device_generation: 1,
+              owner_user_id: OWNER_ID,
+              label: "Mac mini v0.3.28",
+              identity_pubkey_ed25519: "previous-signing",
+              secret_box_pubkey_x25519: "previous-box",
+              secret_box_pubkey_sig: "previous-sig",
+              control_key_epoch: 1,
+              last_seen_at: "2020-01-01T00:00:00.000Z",
+              created_at: "2020-01-01T00:00:00.000Z",
+              pq_protocol_floor: 1,
+            },
+            {
               device_id: hostIdentity.deviceId,
               device_generation: 1,
               owner_user_id: OWNER_ID,
@@ -859,6 +873,17 @@ async function exerciseMobileRelay(t: TestContext, mode: "fresh" | "restored" | 
       if (req.resource === "my_agent_thread_bindings") {
         return {
           bindings: [
+            {
+              binding_id: "88888888-8888-4888-8888-888888888883",
+              binding_epoch: 5,
+              device_id: previousId,
+              device_generation: 1,
+              owner_user_id: OWNER_ID,
+              primary_workspace_id: WORKSPACE_A,
+              principal_id: activeId,
+              engine_thread_id: "thread-previous",
+              inbound_policy: "owner_only",
+            },
             ...[WORKSPACE_B, WORKSPACE_A].map((workspace, i) => ({
               binding_id: "88888888-8888-4888-8888-88888888888" + i,
               binding_epoch: 1,
@@ -1313,7 +1338,12 @@ async function exerciseMobileRelay(t: TestContext, mode: "fresh" | "restored" | 
   assert.ok(wireFramesCount >= 4, "expected encrypted v2 handshake + application frames on wire");
 
   const status = lastStatus as MobileStockDirectoryStatus;
-  assert.equal(status.devices[0]?.activeBindings, 1);
+  assert.equal(status.devices.find((row) => row.deviceId === hostIdentity.deviceId)?.activeBindings, 1);
+  const previous = status.devices.find((row) => row.deviceId === previousId);
+  assert.equal(previous?.olderInstallation, true);
+  assert.equal(previous?.activeBindings, 1);
+  assert.equal(status.hostCount, 1);
+  assert.equal(status.pairedCount, 1);
   assert.deepEqual(status.threads.map((row) => row.threadId), ["thread-stock-1"]);
   const binding = status.threads[0]!;
   assert.equal(binding.threadId, "thread-stock-1");

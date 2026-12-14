@@ -237,6 +237,7 @@ export interface MobileScopedValue<T> {
 }
 
 export interface MobileHostDirectoryRow {
+  readonly olderInstallation: boolean;
   readonly deviceId: string;
   readonly label: string;
   readonly pairingState: StockRelayPairingKind;
@@ -275,7 +276,7 @@ export function formatPairingStateLabel(state: StockRelayPairingKind): string {
     case "manual_pairing_required":
       return "Verify SAS";
     case "host_update_required":
-      return "Update host";
+      return "Waiting for computer";
     case "identity_changed":
       return "Identity changed";
     case "key_revoked":
@@ -355,7 +356,8 @@ export function buildMobileHostDirectoryRows(
       deviceId: device.deviceId,
       label: device.label,
       pairingState: device.pairingState,
-      pairingLabel: formatPairingStateLabel(device.pairingState),
+      olderInstallation: Boolean(device.olderInstallation),
+      pairingLabel: device.olderInstallation ? "Older installation" : formatPairingStateLabel(device.pairingState),
       liveConnectionState: liveByDevice.get(idLower) ?? null,
       pqProtocolFloor: device.pqProtocolFloor,
       activeBindings: device.activeBindings,

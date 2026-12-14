@@ -436,7 +436,16 @@ test("Slice 2 Channels, Waiting, Brain/Files, and Host Directory view models pre
   assert.equal(hostRows[0]!.pinnedSasFingerprint, "ab12:cd34:ef56:7890");
   assert.equal(hostRows[0]!.isPinned, true);
   assert.equal(formatPairingStateLabel("manual_pairing_required"), "Verify SAS");
-  assert.equal(formatPairingStateLabel("host_update_required"), "Update host");
+  assert.equal(formatPairingStateLabel("host_update_required"), "Waiting for computer");
+  const previous = buildMobileHostDirectoryRows({
+    currentScopeKey: scopeKey,
+    directory: { scopeKey, value: [{ ...devices[0]!, pairingState: "host_update_required", olderInstallation: true }] },
+    pinnedHosts: { scopeKey, value: [] },
+    stockEnvironments: [],
+    connectedEnvironments: [],
+  });
+  assert.equal(previous[0]?.pairingLabel, "Older installation");
+  assert.equal(previous[0]?.activeBindings, 3);
 });
 
 test("Slice 2 authored files enforce zero node:*, zero Buffer, zero raw fetch/WebSocket egress, zero denied imports/URLs, and zero em/en dashes", () => {

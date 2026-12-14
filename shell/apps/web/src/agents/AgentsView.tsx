@@ -261,7 +261,7 @@ function AgentRow({ agent, linked, tools, detail, status, doing, mayManage, onRe
               type="button"
               data-slot="agent-status"
               data-interactive=""
-              aria-label={`Open ${agent.name}'s live thread (${status.line})`}
+              aria-label={`Open ${agent.name}'s thread (${status.line})`}
               onClick={onOpenThread}
             >
               {status.line}

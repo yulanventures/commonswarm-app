@@ -6,6 +6,7 @@
  * without opening any relay connection or bypassing E2EE pairing.
  */
 import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
+import { isOlderHostInstallation, OWNER_HOST_PRESENCE_WINDOW_MS } from "../../../../packages/session-client/src/host-installation.ts";
 import type {
   AgentThreadBindingDescriptor,
   HostDeviceDescriptor,
@@ -13,21 +14,19 @@ import type {
 import type { RelayE2eeV2ClientConfig } from "../../../../packages/session-client/src/relay-e2ee-v2.ts";
 import type { StockRelayPairingKind } from "../upstream-shims/lib/stock-remote.ts";
 
-export const OWNER_HOST_PRESENCE_WINDOW_MS = 90_000;
+export { OWNER_HOST_PRESENCE_WINDOW_MS };
 
 export type OwnerHostPresenceKind =
   | "online"
   | "connecting"
   | "offline"
   | "not_paired"
-  | "host_update_required"
+  | "identity_pending"
+  | "older_installation"
   | "identity_changed"
   | "sign_in_required"
   | "device_limit"
   | "key_revoked";
-
-/** A host with a hybrid identity that has published no account identity: an update may not change that. */
-export const HOST_IDENTITY_PENDING_LABEL = "Waiting for host";
 
 export function presenceLabelForOwnerHostKind(kind: OwnerHostPresenceKind): string {
   switch (kind) {
@@ -37,8 +36,10 @@ export function presenceLabelForOwnerHostKind(kind: OwnerHostPresenceKind): stri
       return "Connecting";
     case "offline":
       return "Offline";
-    case "host_update_required":
-      return "Update host";
+    case "identity_pending":
+      return "Waiting for host";
+    case "older_installation":
+      return "Older installation";
     case "not_paired":
       return "Pair host";
     case "identity_changed":
@@ -57,7 +58,8 @@ export function presenceKindForPairingState(state: StockRelayPairingKind | undef
     case "pending":
       return "connecting";
     case "host_update_required":
-      return "host_update_required";
+      // This wire state means no published account identity. It carries no app version.
+      return "identity_pending";
     case "identity_changed":
       return "identity_changed";
     case "sign_in_required":
@@ -95,13 +97,6 @@ export interface OwnerHostEntry {
   readonly trustSource: OwnerHostTrustSource;
   readonly presenceKind: OwnerHostPresenceKind;
   readonly presenceLabel: string;
-  /**
-   * Only read for `host_update_required`. True when the directory proves the host build is too
-   * old to connect by account: it carries no hybrid identity at all. False when it carries one
-   * and has published no account identity, which a current build can also do, so the row must
-   * not tell the person to update. Absent means the caller did not say, and reads as proven.
-   */
-  readonly updateProven?: boolean;
   /** Agents bound to this host in the active workspace only. */
   readonly bindings: readonly AgentThreadBindingDescriptor[];
 }
@@ -199,11 +194,6 @@ export function disambiguateHostDeviceLabels(
     if (aTime !== bTime) return aTime.localeCompare(bTime);
     return a.deviceId.localeCompare(b.deviceId);
   });
-  const counts = new Map<string, number>();
-  for (const device of ordered) {
-    const key = device.label.trim().toLowerCase();
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
   const seen = new Map<string, number>();
   const labels = new Map<string, string>();
   for (const device of ordered) {
@@ -211,7 +201,7 @@ export function disambiguateHostDeviceLabels(
     const key = base.toLowerCase();
     const index = (seen.get(key) ?? 0) + 1;
     seen.set(key, index);
-    labels.set(device.deviceId, (counts.get(key) ?? 0) > 1 && index > 1 ? `${base} (${index})` : base);
+    labels.set(device.deviceId, index > 1 ? `${base} (${index})` : base);
   }
   return labels;
 }
@@ -223,7 +213,6 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
   const activeDevices = input.devices.filter(
     (device) => !device.revokedAt && device.ownerUserId.toLowerCase() === normalizedOwner,
   );
-  const disambiguatedLabels = disambiguateHostDeviceLabels(activeDevices);
   const hosts: OwnerHostEntry[] = [];
   const bindingsByPrincipalId = new Map<string, OwnerHostBindingEntry>();
   const pairedTargets: Array<{
@@ -232,7 +221,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
     readonly config: RelayE2eeV2ClientConfig;
   }> = [];
 
-  for (const device of activeDevices) {
+  const installations = activeDevices.map((device) => {
     const isLocalMac = device.deviceId.toLowerCase() === input.localDeviceId?.toLowerCase();
     const rawConfig = isLocalMac ? undefined : input.pairedConfigsByDeviceId.get(device.deviceId);
     const validConfig = !isLocalMac && isMatchingRelayConfig(device, input.workspaceId, rawConfig) ? rawConfig : null;
@@ -241,7 +230,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
     const recentHeartbeat = Number.isFinite(heartbeatMs) && nowMs - heartbeatMs < OWNER_HOST_PRESENCE_WINDOW_MS;
     const online = isLocalMac ? Boolean(input.localDeviceRunning) : recentHeartbeat;
     const pairingState = isLocalMac ? undefined : input.pairingStatesByDeviceId?.get(device.deviceId);
-    const presenceKind: OwnerHostPresenceKind = isLocalMac
+    const status: OwnerHostPresenceKind = isLocalMac
       ? online
         ? "online"
         : "offline"
@@ -250,12 +239,19 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
         : online
           ? "online"
           : "offline";
-    const updateProven = !device.pqV2;
-    const presenceLabel =
-      presenceKind === "host_update_required" && !updateProven
-        ? HOST_IDENTITY_PENDING_LABEL
-        : presenceLabelForOwnerHostKind(presenceKind);
+    // An installation can survive a reinstall as a separate directory record.
+    // Never merge by label, infer a version, or hide a sleeping paired computer.
+    const presenceKind: OwnerHostPresenceKind = status === "identity_pending" && isOlderHostInstallation(device, nowMs)
+      ? "older_installation" : status;
+    return { device, isLocalMac, validConfig, paired, online, presenceKind };
+  });
 
+  // A past registration must not turn the only current Mac into “Mac (2)”.
+  const currentLabels = disambiguateHostDeviceLabels(installations.flatMap(
+    ({ device, presenceKind }) => presenceKind === "older_installation" ? [] : [device]));
+  const previousLabels = disambiguateHostDeviceLabels(installations.flatMap(
+    ({ device, presenceKind }) => presenceKind === "older_installation" ? [device] : []));
+  for (const { device, isLocalMac, validConfig, paired, online, presenceKind } of installations) {
     // Include ALL non-revoked bindings on this host for the active workspace.
     const hostBindings = input.bindings.filter(
       (row) =>
@@ -266,7 +262,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
         row.primaryWorkspaceId.toLowerCase() === normalizedWorkspace,
     );
 
-    const displayLabel = disambiguatedLabels.get(device.deviceId) ?? device.label;
+    const displayLabel = currentLabels.get(device.deviceId) ?? previousLabels.get(device.deviceId) ?? device.label;
     const pairingMode = device.accountIdentity?.pairingMode ?? null;
     const trustSource: OwnerHostTrustSource = isLocalMac
       ? "local"
@@ -284,8 +280,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
       pairingMode,
       trustSource,
       presenceKind,
-      presenceLabel,
-      ...(presenceKind === "host_update_required" ? { updateProven } : {}),
+      presenceLabel: presenceLabelForOwnerHostKind(presenceKind),
       bindings: hostBindings,
     };
     hosts.push(hostEntry);
@@ -293,7 +288,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
     for (const binding of hostBindings) {
       const principalKey = binding.principalId.toLowerCase();
       const existing = bindingsByPrincipalId.get(principalKey);
-      if (!existing || binding.bindingEpoch > existing.binding.bindingEpoch) {
+      if (presenceKind !== "older_installation" && (!existing || binding.bindingEpoch > existing.binding.bindingEpoch)) {
         bindingsByPrincipalId.set(principalKey, { host: hostEntry, binding });
       }
       if (!isLocalMac && validConfig && binding.engineThreadId && !binding.channelWakeOnly) {
@@ -327,6 +322,16 @@ export interface RemoteStockCandidate {
   readonly presence: "connecting" | "connected" | "offline";
 }
 
+/** Use the computer's live thread connections only for display. Directory trust
+ * and local hosting state always come from the original directory. */
+export function displayedHostPresence(host: OwnerHostEntry, remote?: RemoteStockCandidate["presence"] | null) {
+  if (host.isLocalMac || !host.paired || !remote) {
+    return { presenceKind: host.presenceKind, presenceLabel: host.presenceLabel };
+  }
+  const presenceKind = remote === "connected" ? "online" : remote;
+  return { presenceKind, presenceLabel: presenceLabelForOwnerHostKind(presenceKind) } as const;
+}
+
 export type RemoteStockNavigationDecision =
   | { readonly kind: "stock"; readonly environmentId: string; readonly threadId: string }
   | { readonly kind: "hosts_settings" }
@@ -336,18 +341,12 @@ export type RemoteStockNavigationDecision =
 export function hostNeedsSettingsAttention(host: Pick<OwnerHostEntry, "paired" | "presenceKind">): boolean {
   return (
     !host.paired &&
+    host.presenceKind !== "older_installation" &&
+    host.presenceKind !== "identity_pending" &&
     host.presenceKind !== "online" &&
     host.presenceKind !== "connecting" &&
     host.presenceKind !== "offline"
   );
-}
-
-/**
- * The host has a hybrid identity and has published no account identity yet. Only the host can
- * change that, so nothing here asks the person to act.
- */
-export function hostAwaitsIdentity(host: Pick<OwnerHostEntry, "presenceKind" | "updateProven">): boolean {
-  return host.presenceKind === "host_update_required" && host.updateProven === false;
 }
 
 /**
@@ -361,12 +360,12 @@ export function countHostsNeedingAttention(snapshot: OwnerHostDirectorySnapshot,
     (host) =>
       !host.isLocalMac &&
       host.bindings.some((binding) => !binding.revokedAt) &&
-      hostNeedsSettingsAttention(host) &&
-      !hostAwaitsIdentity(host),
+      hostNeedsSettingsAttention(host),
   ).length;
 }
 
-function isPairedRemoteStockBindingAdmitted(input: {
+/** Checks a placement even when its relay is down. Navigation also requires a live connection. */
+export function isPairedRemoteStockBindingAdmitted(input: {
   readonly scopeKey: string;
   readonly hostDirectory: OwnerHostDirectorySnapshot;
   readonly entry: RemoteStockCandidate | null | undefined;

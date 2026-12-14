@@ -7,7 +7,7 @@ import {
 } from "../../../../packages/runtime/src/channel-access.ts";
 import type { ShellConnectionManager } from "../../../../packages/runtime/src/connection-manager.ts";
 import type { WorkspaceController, WorkspaceControllerState } from "../../../../packages/runtime/src/workspace-controller.ts";
-import type { OwnerHostDirectorySnapshot } from "../company/host-directory-view.ts";
+import { displayedHostPresence, type OwnerHostDirectorySnapshot, type RemoteStockCandidate } from "../company/host-directory-view.ts";
 
 export interface AgentChannel {
   readonly id: string;
@@ -30,6 +30,7 @@ function agentHosts(
   agent: AgentSeatRecord,
   viewerId: string | undefined,
   directory: OwnerHostDirectorySnapshot | undefined,
+  remotePresenceByHost?: ReadonlyMap<string, RemoteStockCandidate["presence"]>,
 ) {
   if (!viewerId || viewerId !== agent.ownerUserId || !directory?.directoryLoaded) return [];
   return directory.hosts
@@ -37,7 +38,10 @@ function agentHosts(
       binding.ownerUserId === viewerId && !binding.revokedAt && !binding.channelWakeOnly &&
       binding.principalId === agent.principalId && binding.primaryWorkspaceId === directory.workspaceId &&
       binding.deviceGeneration === host.deviceGeneration))
-    .map(({ label, presenceLabel }) => ({ label, availability: presenceLabel }));
+    .map((host) => ({
+      label: host.label,
+      availability: displayedHostPresence(host, remotePresenceByHost?.get(host.deviceId)).presenceLabel,
+    }));
 }
 
 // Only the viewer's joined conversations enter this projection. Missing membership
@@ -88,10 +92,11 @@ export function agentRosterDetail(
   state: WorkspaceControllerState,
   agent: AgentSeatRecord,
   directory?: OwnerHostDirectorySnapshot,
+  remotePresenceByHost?: ReadonlyMap<string, RemoteStockCandidate["presence"]>,
 ) {
   return {
     hosts: agentHosts(agent, state.activeAccount?.userId,
-      directory?.workspaceId === state.activeWorkspaceId ? directory : undefined),
+      directory?.workspaceId === state.activeWorkspaceId ? directory : undefined, remotePresenceByHost),
     channels: agentChannels(state, agent.principalId)
       .filter((row) => row.joined)
       .map((row) => ({ label: channelLabel(row), lead: row.lead })),

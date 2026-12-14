@@ -32,14 +32,16 @@ import {
 import {
   channelAuthorThreads,
   connectionIssue,
+  currentThreadAttempt,
   isPeopleConversation,
   mobileInbox,
+  sameThreadBinding,
   threadDestination,
   threadRegistration,
   type InboxRow,
   type InboxTarget,
+  type ThreadOpenAttempt,
 } from "../lib/mobile-inbox.ts";
-import type { MobileThreadBinding } from "../lib/mobile-stock-directory.ts";
 import {
   isChannelWakeOnlyEnvironment,
   observeRemoteStock,
@@ -63,17 +65,17 @@ const QUICK_REACTIONS = ["\uD83D\uDC4D", "\u2705", "\uD83D\uDC40"] as const;
 function ChannelAuthor({
   author,
   thread,
-  pendingEnvironmentId,
+  attempt,
   onOpen,
 }: {
   author: SignalRecord["author"];
   thread: InboxRow | null;
-  pendingEnvironmentId: string | undefined;
+  attempt: ThreadOpenAttempt | null;
   onOpen: (target: InboxTarget) => void;
 }) {
-  const connecting =
+  const selected =
     thread?.target.kind === "thread" &&
-    thread.target.binding.environmentId === pendingEnvironmentId;
+    attempt && sameThreadBinding(thread.target.binding, attempt.binding);
   const name = (
     <Text
       numberOfLines={1}
@@ -101,7 +103,7 @@ function ChannelAuthor({
       <IconRobot size={16} color="#d6f25c" />
       {name}
       <Text numberOfLines={1} style={{ color: "#969ba5", fontSize: 12, flexShrink: 1 }}>
-        {connecting ? "Connecting" : thread.computer.label}
+        {selected ? (attempt?.failed ? "Retry" : "Connecting") : thread.computer.label}
       </Text>
     </Pressable>
   );
@@ -194,11 +196,12 @@ export function MobileChannelsView(
   const followLatest = useRef(true);
   const request = useRef(0);
   const [openingDm, setOpeningDm] = useState(false);
-  const [pendingThread, setPendingThread] = useState<{
-    binding: MobileThreadBinding;
-    scope: string;
-    requestId: number;
-  } | null>(null);
+  const [threadOpen, setThreadOpen] = useState<ThreadOpenAttempt | null>(null);
+  const attempt = currentThreadAttempt(threadOpen, scope === liveScope ? scope : null, props.visit, inbox.rows);
+  const pendingThread = attempt?.failed ? null : attempt;
+  useEffect(() => {
+    if (threadOpen && !attempt) setThreadOpen(null);
+  }, [threadOpen, attempt]);
   const attemptedThread = useRef<number | null>(null);
   const insets = useSafeAreaInsets();
   const [drafts, setDrafts] = useState<MobileComposerDrafts>({});
@@ -220,7 +223,7 @@ export function MobileChannelsView(
     setOpened(null);
     setReading(false);
     setOpeningDm(false);
-    setPendingThread(null);
+    setThreadOpen(null);
     return () => {
       request.current++;
     };
@@ -242,8 +245,7 @@ export function MobileChannelsView(
     if (!pendingThread) return;
     const timer = setTimeout(() => {
       if (request.current !== pendingThread.requestId) return;
-      setPendingThread(null);
-      setActionError("Could not reach this computer. Tap the agent to retry.");
+      setThreadOpen((current) => current === pendingThread ? { ...current, failed: true } : current);
     }, 15_000);
     return () => clearTimeout(timer);
   }, [pendingThread]);
@@ -262,26 +264,24 @@ export function MobileChannelsView(
         (agent) => agent.principalId.toLowerCase() === binding.principalId.toLowerCase(),
       )
     ) {
-      setPendingThread(null);
+      setThreadOpen(null);
       return;
     }
     if (stockStatus.scopeKey !== scope) return;
     if (isChannelWakeOnlyEnvironment(binding.environmentId)) {
-      setPendingThread(null);
-      setActionError("This agent is available in channels only.");
+      setThreadOpen(null);
       return;
     }
     const issue = connectionIssue(stockStatus.pairingStatesByDeviceId[binding.deviceId]);
     if (issue) {
-      setPendingThread(null);
-      setActionError(issue);
+      setThreadOpen({ ...pendingThread, failed: true });
       return;
     }
     const live = remoteStockEnvironments();
     const destination = threadDestination(binding, scope, stockStatus, live);
     if (destination) {
       request.current++;
-      setPendingThread(null);
+      setThreadOpen(null);
       props.onOpenThread(destination);
       return;
     }
@@ -290,12 +290,7 @@ export function MobileChannelsView(
     attemptedThread.current = requestId;
     const failed = () => {
       if (request.current !== requestId || !pinned.isCurrent(pinned.workspaceId)) return;
-      setPendingThread(null);
-      setActionError(
-        isChannelWakeOnlyEnvironment(binding.environmentId)
-          ? "This agent is available in channels only."
-          : `Could not reach ${entry.label}. Tap the agent to retry.`,
-      );
+      setThreadOpen((current) => current === pendingThread ? { ...current, failed: true } : current);
     };
     try {
       void openRemoteStock(entry).registration.catch(failed);
@@ -354,7 +349,7 @@ export function MobileChannelsView(
     if (!host || !pinned?.isCurrent(authState.activeWorkspaceId)) return;
     const id = ++request.current;
     setOpeningDm(false);
-    setPendingThread(null);
+    setThreadOpen(null);
     followLatest.current = true;
     setOpened(target);
     setReading(true);
@@ -463,7 +458,7 @@ export function MobileChannelsView(
       return;
     const id = ++request.current;
     setActionError(null);
-    setPendingThread(null);
+    setThreadOpen(null);
     const state = host.controller.getState();
     if (target.kind === "thread") {
       const owned = selectOwnedRosterAgents(state.roster, pinned.userId);
@@ -471,16 +466,14 @@ export function MobileChannelsView(
         !owned.some((a) => a.principalId.toLowerCase() === target.binding.principalId.toLowerCase())
       )
         return;
-      const destination = threadDestination(
-        target.binding,
-        scope,
-        stockStatus,
-        remoteStockEnvironments(),
-      );
+      const live = remoteStockEnvironments();
+      const destination = threadDestination(target.binding, scope, stockStatus, live);
       if (destination) props.onOpenThread(destination);
       else {
-        setPendingThread({ binding: target.binding, scope, requestId: id });
-        refreshHosts();
+        setThreadOpen({ binding: target.binding, scope, visit: props.visit, requestId: id });
+        // Retry an admitted thread directly. Only a missing registration
+        // needs the account directory to be read again.
+        if (!threadRegistration(target.binding, scope, stockStatus, live)) refreshHosts();
       }
       return;
     }
@@ -556,7 +549,7 @@ export function MobileChannelsView(
         visit={props.visit}
         onNavigate={props.onNavigate}
         onShowThreads={props.onShowThreads}
-        pendingEnvironmentId={pendingThread?.binding.environmentId}
+        threadAttempt={attempt}
         channels={channels}
         dms={inbox.rows}
         discovering={Boolean(scope && (scope !== liveScope || scope !== stockStatus.scopeKey))}
@@ -573,7 +566,7 @@ export function MobileChannelsView(
   }
 
   const goBack = () => {
-    setPendingThread(null);
+    setThreadOpen(null);
     if (activeThreadRootId) {
       host?.controller.setActiveThreadRoot(null);
     } else {
@@ -672,7 +665,7 @@ export function MobileChannelsView(
                 <ChannelAuthor
                   author={signal.author}
                   thread={threadForAuthor(signal)}
-                  pendingEnvironmentId={pendingThread?.binding.environmentId}
+                  attempt={attempt}
                   onOpen={handleOpenDm}
                 />
                 <Text style={{ color: "#777e88", fontSize: 11 }}>

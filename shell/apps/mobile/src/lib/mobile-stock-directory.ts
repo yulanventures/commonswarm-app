@@ -12,6 +12,7 @@
  *   `releaseRemoteStock()`, clears registrations, and drops any late callbacks.
  */
 import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
+import { isOlderHostInstallation } from "../../../../packages/session-client/src/host-installation.ts";
 import type {
   PinnedAccountContext,
   WorkspaceSummary,
@@ -49,6 +50,7 @@ export interface MobileHostDirectoryDeviceSummary {
   readonly lastSeenAt: string | null;
   readonly pqProtocolFloor: 1 | 2;
   readonly pairingState: StockRelayPairingKind;
+  readonly olderInstallation?: boolean;
   readonly activeBindings: number;
   readonly channelWakeOnlyBindings: number;
 }
@@ -457,6 +459,12 @@ export function startMobileStockDirectory(
         );
         const activeBindingsByDevice = new Map<string, number>();
         const wakeOnlyBindingsByDevice = new Map<string, number>();
+        const checkedAt = nowMs();
+        const earlier = new Set([...devicesById.values()].filter((device) =>
+          synced.pairingStatesByDeviceId.get(device.deviceId) === "host_update_required" &&
+          !synced.pairedConfigsByDeviceId.has(device.deviceId) &&
+          isOlderHostInstallation(device, checkedAt),
+        ).map((device) => device.deviceId));
         const threads: MobileThreadBinding[] = [];
         const targets: StockHostTarget[] = [];
         for (const binding of result.directory.bindings) {
@@ -482,6 +490,9 @@ export function startMobileStockDirectory(
             device.deviceId,
             (activeBindingsByDevice.get(device.deviceId) ?? 0) + 1,
           );
+          // Keep the count and last contact for Settings without making a
+          // previous installation a destination for taps or channel authors.
+          if (earlier.has(device.deviceId)) continue;
           // Keep the native thread visible while its computer connects.
           threads.push({
             principalId: binding.principalId,
@@ -538,6 +549,7 @@ export function startMobileStockDirectory(
               lastSeenAt: device.lastSeenAt,
               pqProtocolFloor: device.pqProtocolFloor === 2 ? 2 : 1,
               pairingState: statesRecord[device.deviceId] ?? "pending",
+              olderInstallation: earlier.has(device.deviceId),
               activeBindings: activeBindingsByDevice.get(device.deviceId) ?? 0,
               channelWakeOnlyBindings: wakeOnlyBindingsByDevice.get(device.deviceId) ?? 0,
             }),
@@ -546,7 +558,7 @@ export function startMobileStockDirectory(
           scopeKey: nextKey,
           threads: Object.freeze(threads),
           keyStatus: synced.keyStatus?.kind ?? null,
-          hostCount: devicesById.size,
+          hostCount: deviceSummaries.filter((device) => !device.olderInstallation).length,
           pairedCount: deviceSummaries.filter((device) => device.pairingState === "ready").length,
           pairingStatesByDeviceId: statesRecord,
           devices: Object.freeze(deviceSummaries),

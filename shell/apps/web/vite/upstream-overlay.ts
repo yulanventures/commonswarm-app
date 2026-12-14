@@ -225,11 +225,19 @@ function scopedStockSource(file: string, source: string): string {
   if (file === "components/Sidebar.tsx") {
     // Only native thread bindings awaiting their shell need a slot. T3 owns
     // every admitted thread, its triage, keyboard navigation, search and menus.
-    replace("  const canShowEmptyState =", "  const workspace = useCommonSwarmSidebarSlots();\n  const canShowEmptyState = !workspace &&");
-    replace("                    for (const item of sidebarListItems) {", `                    if (!sidebarListItems.length) items.push(workspace?.pendingThreads);
+    replace("  const canShowEmptyState =", `  const workspace = useCommonSwarmSidebarSlots();
+  const pending = pendingThreadLayout(workspace?.pendingThreads);
+  const canShowEmptyState = !workspace &&`);
+    // Insert individually keyed children. An unkeyed array is remounted when
+    // the first pinned row arrives or leaves ahead of it.
+    replace("                    for (const item of sidebarListItems) {", `                    if (!sidebarListItems.length) items.push(...pending.rows);
                     for (const item of sidebarListItems) {
-                      if (item.kind === "marker" && item.marker === "active-placeholder") items.push(workspace?.pendingThreads);`);
-    source = 'import { useCommonSwarmSidebarSlots } from "~/lib/stock-sidebar-slots";\n' + source;
+                      if (item.kind === "marker" && item.marker === "active-placeholder") items.push(...pending.rows);`);
+    // Let T3 measure placeholder handoffs like shelf layout changes. A removal
+    // animation would otherwise clone the old row alongside its live thread.
+    replace("  const shelfLayoutKey = [", `  const shelfLayoutKey = [
+    pending.key,`);
+    source = 'import { pendingThreadLayout, useCommonSwarmSidebarSlots } from "~/lib/stock-sidebar-slots";\n' + source;
     replace("gt`No threads found`", "gt`No agents found`");
     replace("gt`Thread search results`", "gt`Agent search results`");
   }

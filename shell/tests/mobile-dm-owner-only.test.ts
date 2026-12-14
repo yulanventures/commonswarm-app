@@ -1,4 +1,6 @@
-import { channelAuthorThreads, groupAgentRows, mobileInbox, threadDestination, threadRegistration } from "../apps/mobile/src/lib/mobile-inbox.ts";
+import {
+  channelAuthorThreads, connectionIssue, currentThreadAttempt, groupAgentRows, mobileInbox, threadDestination, threadRegistration,
+} from "../apps/mobile/src/lib/mobile-inbox.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -186,6 +188,20 @@ test("the inbox has native threads and people only, even before discovery and af
   assert.equal(groups.size, 2);
   assert.equal(groups.get("other")?.rows[0]?.detail, "Computer identity changed");
   assert.equal(groups.get("other")?.rows[0]?.unreadCount, 0);
+  const earlier = mobileInbox({
+    ...input,
+    status: {
+      ...input.status,
+      devices: [...input.status.devices, { deviceId: "earlier", label: "Studio Mac", olderInstallation: true }],
+      threads: [{ ...binding, environmentId: "past", deviceId: "earlier" }, binding],
+      pairingStatesByDeviceId: { mac: "ready", earlier: "host_update_required" },
+    },
+  });
+  assert.deepEqual([...groupAgentRows(earlier.rows).keys()], ["mac"]);
+  assert.deepEqual(channelAuthorThreads(earlier.rows, "workspace")(signal)?.target, { kind: "thread", binding });
+  assert.equal(earlier.rows.some((item) => item.key === "thread:past"), false);
+  assert.deepEqual(earlier.rows, result.rows);
+  assert.equal(connectionIssue("host_update_required"), "Waiting for computer");
   for (const restricted of [
     mobileInbox({ ...input, isChannelOnly: (environmentId) => environmentId === "stock-a" }),
     mobileInbox({ ...input, status: { ...input.status, threads: [] } }),
@@ -204,6 +220,46 @@ test("the inbox has native threads and people only, even before discovery and af
   };
   const historical = [emptySelf, { ...emptySelf, kind: "group_dm" as const }, input.conversations[3]!];
   assert.deepEqual(mobileInbox({ ...input, conversations: historical }).rows.map(r => r.key), ["thread:stock-a"]);
+});
+
+test("mobile agent failures stay with the selected thread and clear on recovery, removal, visit or scope change", () => {
+  const failed = { principalId: "a", deviceId: "mini", environmentId: "stock-1", threadId: "t" };
+  const active = { principalId: "b", deviceId: "mini", environmentId: "stock-2", threadId: "u" };
+  const offline = { id: "stock-1", hostId: "mini", seatId: "a", threadId: "t", presence: "offline" as const };
+  const connected = { id: "stock-2", hostId: "mini", seatId: "b", threadId: "u", presence: "connected" as const };
+  const input = {
+    scope: "current", viewerId: "me",
+    status: {
+      scopeKey: "current", threads: [failed, active], pairingStatesByDeviceId: { mini: "ready" as const },
+      devices: [{ deviceId: "mini", label: "Office Mac" }],
+    },
+    registry: [offline, connected], threads: [], contacts: [], members: [], conversations: [],
+    ownedAgents: [{ principalId: "a", name: "Research" }, { principalId: "b", name: "Builder" }],
+  };
+  const { rows } = mobileInbox(input);
+  assert.equal(rows.find((r) => r.key === "thread:stock-1")?.detail, "Unavailable");
+  assert.equal(rows.find((r) => r.key === "thread:stock-2")?.detail, null);
+  for (const changed of [
+    { registry: [offline, { ...connected, hostId: "another" }] },
+    { registry: [offline, { ...connected, threadId: "unrelated" }] },
+    { isChannelOnly: (environmentId: string) => environmentId === active.environmentId },
+    { ownedAgents: [input.ownedAgents[0]!] },
+  ]) assert.equal(mobileInbox({ ...input, ...changed }).rows.find((r) => r.key === "thread:stock-1")?.detail, "Offline");
+  const attempt = { scope: "current", visit: 4, requestId: 12, binding: failed, failed: true };
+  assert.equal(currentThreadAttempt(attempt, "current", 4, rows), attempt);
+  assert.equal(currentThreadAttempt(attempt, "other", 4, rows), null);
+  assert.equal(currentThreadAttempt(attempt, "current", 5, rows), null);
+  assert.equal(currentThreadAttempt(attempt, "current", 4, []), null);
+  for (const change of [
+    { deviceId: "laptop" }, { threadId: "other" }, { environmentId: "stock-next" }, { principalId: "replacement" },
+  ]) {
+    const stale = { ...attempt, binding: { ...failed, ...change } };
+    assert.equal(currentThreadAttempt(stale, "current", 4, rows), null);
+  }
+  const recovered = mobileInbox({ ...input, registry: [{ ...offline, presence: "connected" }, connected] });
+  assert.equal(currentThreadAttempt(attempt, "current", 4, recovered.rows), null);
+  const pending = { ...attempt, failed: false };
+  assert.equal(currentThreadAttempt(pending, "current", 4, recovered.rows), pending, "only the active tap can navigate");
 });
 
 test("a native DM only opens the original thread on the live, current registration", () => {

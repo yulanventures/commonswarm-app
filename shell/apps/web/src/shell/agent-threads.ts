@@ -2,6 +2,7 @@ import type { AgentSeatRecord } from "../../../../packages/contracts/src/index.t
 import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
 import {
   canNavigateToRemoteStockEntry,
+  isPairedRemoteStockBindingAdmitted,
   type OwnerHostDirectorySnapshot,
   type RemoteStockCandidate,
 } from "../company/host-directory-view.ts";
@@ -29,6 +30,8 @@ export interface SidebarThreadDirectory {
   readonly placements: ReadonlyMap<string, AgentThread>;
   /** Only admitted engine environments, for the T3 sidebar and its search. */
   readonly environments: ReadonlyMap<string, AgentThread>;
+  /** Computer status for display only. Opening a thread still requires its own connection. */
+  readonly remotePresenceByHost: ReadonlyMap<string, RemoteStockCandidate["presence"]>;
   /** Only an unambiguous private destination or a channel-only label for a channel identity. */
   readonly byPrincipalId: ReadonlyMap<string, AgentThread>;
   /** Client-visible channel identities. The original roster remains the authority for writes. */
@@ -73,7 +76,8 @@ export function workspaceAgentThreads(input: {
   const placements = new Map<string, AgentThread>();
   const byPrincipalId = new Map<string, AgentThread>();
   const environments = new Map<string, AgentThread>();
-  if (!scopeKey || !viewerId) return { placements, byPrincipalId, environments, roster: [] };
+  const remotePresenceByHost = new Map<string, RemoteStockCandidate["presence"]>();
+  if (!scopeKey || !viewerId) return { placements, byPrincipalId, environments, remotePresenceByHost, roster: [] };
   const owned = ownerThreadCandidates(input.roster, viewerId);
   const ambiguous = new Set<string>();
   const remember = (thread: AgentThread, environmentId?: string) => {
@@ -104,6 +108,7 @@ export function workspaceAgentThreads(input: {
     }, registration?.environmentId);
   }
   for (const host of hosts) {
+    if (host.presenceKind === "older_installation") continue;
     for (const binding of host.bindings) {
       if (binding.revokedAt || !binding.engineThreadId || binding.ownerUserId !== viewerId ||
           binding.primaryWorkspaceId !== directory.workspaceId || binding.deviceGeneration !== host.deviceGeneration ||
@@ -111,11 +116,22 @@ export function workspaceAgentThreads(input: {
       const id = remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration);
       const candidate = remote.find((entry) => entry.id === id && entry.threadId === binding.engineThreadId &&
         entry.seatId.toLowerCase() === binding.principalId.toLowerCase() && entry.hostId === host.deviceId);
-      const admitted = canNavigateToRemoteStockEntry({ scopeKey, hostDirectory: directory, entry: candidate });
+      const selection = { scopeKey, hostDirectory: directory, entry: candidate };
+      const admitted = canNavigateToRemoteStockEntry(selection);
+      const channelOnly = binding.channelWakeOnly === true || (!host.isLocalMac && input.isChannelOnly(id));
+      // A failed thread can share a computer with healthy ones. Only current,
+      // authorized private threads count, regardless of directory order.
+      if (candidate && !channelOnly && owned.has(binding.principalId.toLowerCase()) &&
+          (candidate.presence === "connected" ? admitted : isPairedRemoteStockBindingAdmitted(selection))) {
+        const previous = remotePresenceByHost.get(host.deviceId);
+        if (!previous || previous === "offline" || candidate.presence === "connected") {
+          remotePresenceByHost.set(host.deviceId, candidate.presence);
+        }
+      }
       remember({
         principalId: binding.principalId, threadId: binding.engineThreadId, hostId: host.deviceId,
         ...(host.isLocalMac ? {} : { remoteId: id }),
-        hostLabel: host.label, channelOnly: binding.channelWakeOnly === true || (!host.isLocalMac && input.isChannelOnly(id)),
+        hostLabel: host.label, channelOnly,
       }, admitted ? id : undefined);
     }
   }
@@ -124,7 +140,7 @@ export function workspaceAgentThreads(input: {
   const roster = input.roster.filter((agent) => agent.transport === "local" &&
     (agent.isThreadAgent === true || byPrincipalId.has(agent.principalId.toLowerCase()) ||
       ambiguous.has(agent.principalId.toLowerCase())));
-  return { placements, byPrincipalId, environments, roster };
+  return { placements, byPrincipalId, environments, remotePresenceByHost, roster };
 }
 
 /**

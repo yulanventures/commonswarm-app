@@ -2,7 +2,7 @@
  * Account-trust PR 5 UI & security witnesses:
  * - Hosts & devices local hosting presenter (all 7 DesktopLocalHostingState values + foreign_owner non-leakage)
  * - Local owner IPC error mapping (offline 503 refusal, silent confirmation cancel, busy, non-owner)
- * - Remote host row presenter across all 9 OwnerHostPresenceKind states + Remove safety gate
+ * - Remote host row presenter across all OwnerHostPresenceKind states + Remove safety gate
  * - Settings > Debug strict redaction, foreign_owner non-leakage, and synchronous cross-account fencing
  * - PR 4 IPC diagnostic action allowlist & trusted summary templates
  */
@@ -25,7 +25,6 @@ import {
   countHostsNeedingAttention,
   findConnectingRemoteStockCandidate,
   formatOwnerDirectoryScopeKey,
-  hostAwaitsIdentity,
   resolveDirectAgentRemoteNavigation,
   resolveRemoteRowNavigation,
   type OwnerHostDirectorySnapshot,
@@ -55,7 +54,7 @@ function baseLocalStatus(
     state: hosting.state === "running" ? "running" : "stopped",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.39",
+    appVersion: "0.3.40",
     deviceId: hosting.deviceId,
     deviceGeneration: hosting.deviceGeneration,
     ownerUserId: hosting.ownedByThisAccount ? OWNER : null,
@@ -111,6 +110,12 @@ test("local identity waits for workspace sync, retries a stale read and drops la
   sync.resolve();
   assert.equal((await first)?.hosting?.deviceId, DEVICE_A);
   assert.equal(reads, 2);
+  assert.equal(await readScopedLocalHost({
+    async getLocalHostStatus() { return { ok: false, error: { code: "stale_context", message: "switching" } }; },
+  }, auth, pinned, () => true), undefined);
+  assert.equal(await readScopedLocalHost({
+    async getLocalHostStatus() { return { ok: false, error: { code: "forbidden", message: "refused" } }; },
+  }, auth, pinned, () => true), null);
   assert.equal(await readScopedLocalHost({
     async getLocalHostStatus() {
       active = false;
@@ -350,7 +355,8 @@ test("presentOwnerHostRow hides manual Pair for connecting hosts, keeps identity
     ["sign_in_required", "verify_client", true],
     ["key_revoked", "control_keys", true],
     ["device_limit", "control_keys", true],
-    ["host_update_required", "none", true],
+    ["identity_pending", "none", false],
+    ["older_installation", "none", false],
   ];
   for (const [kind, expectedAction, expectNote] of cases) {
     const row = presentOwnerHostRow(sampleHostEntry({ presenceKind: kind, online: false }), {
@@ -402,7 +408,7 @@ test("host removal confirm names the agents that lose the host and says it is pe
   );
 });
 
-test("Update host is shown only when the directory proves an old build; otherwise the row waits for the host", () => {
+test("missing account identities distinguish older installations from live or newly registered computers", () => {
   const device = {
     deviceId: DEVICE_B,
     deviceGeneration: 1,
@@ -415,12 +421,13 @@ test("Update host is shown only when the directory proves an old build; otherwis
     lastSeenAt: "2026-12-10T03:00:00.000Z",
     revokedAt: null,
   };
-  const build = (pqV2: unknown) =>
+  const build = (extra: Record<string, unknown> = {}, localDeviceId?: string) =>
     buildOwnerHostDirectory({
       scopeKey: JSON.stringify(["login-a", WS, 1]),
       ownerUserId: OWNER,
       workspaceId: WS,
-      devices: [{ ...device, ...(pqV2 ? { pqV2 } : {}) } as never],
+      devices: [{ ...device, ...extra }],
+      ...(localDeviceId ? { localDeviceId, localDeviceRunning: true } : {}),
       bindings: [],
       pairedConfigsByDeviceId: new Map(),
       pairingStatesByDeviceId: new Map([[DEVICE_B, "host_update_required"]]),
@@ -428,30 +435,41 @@ test("Update host is shown only when the directory proves an old build; otherwis
       nowMs: Date.parse("2026-12-10T03:00:10.000Z"),
     }).snapshot.hosts[0]!;
 
-  // No hybrid identity at all: the build predates account connection.
-  const old = build(null);
-  assert.equal(old.presenceKind, "host_update_required");
-  assert.equal(old.updateProven, true);
-  assert.equal(old.presenceLabel, "Update host");
-  assert.equal(hostAwaitsIdentity(old), false);
+  const inactive = { lastSeenAt: "2026-12-04T03:00:00.000Z" };
+  const old = build(inactive);
+  assert.equal(old.presenceKind, "older_installation");
   const oldRow = presentOwnerHostRow(old, { directoryLoaded: true });
-  assert.equal(oldRow.badgeLabel, "Update host");
-  assert.equal(oldRow.badgeTone, "needs-you");
-
-  // A hybrid identity with no published account identity: a current build does that too.
-  const pending = build({ identityKeyId: "kid", hybridFingerprintSha384: "fp" });
-  assert.equal(pending.presenceKind, "host_update_required");
-  assert.equal(pending.updateProven, false);
-  assert.equal(pending.presenceLabel, "Waiting for host");
-  assert.equal(hostAwaitsIdentity(pending), true);
-  const pendingRow = presentOwnerHostRow(pending, { directoryLoaded: true });
-  assert.equal(pendingRow.badgeLabel, "Waiting for host");
-  assert.equal(pendingRow.badgeTone, "idle");
-  assert.doesNotMatch(`${pendingRow.badgeLabel} ${pendingRow.note}`, /update/i);
-
-  // A caller that does not say reads as proven, and no other state awaits identity.
-  assert.equal(hostAwaitsIdentity(sampleHostEntry({ presenceKind: "host_update_required" })), false);
-  assert.equal(hostAwaitsIdentity(sampleHostEntry({ presenceKind: "offline", updateProven: false })), false);
+  assert.equal(oldRow.badgeLabel, "Older installation");
+  assert.equal(oldRow.badgeTone, "idle");
+  assert.equal(oldRow.actionKind, "none");
+  assert.equal(oldRow.canRemove, true);
+  assert.equal(build(inactive, DEVICE_B).presenceKind, "online");
+  // The same channel author can have records from both installations.
+  // A higher epoch on the obsolete one must not steal the current destination.
+  const binding = (deviceId: string, bindingEpoch: number) => ({
+    deviceId, bindingEpoch, bindingId: deviceId, deviceGeneration: 1, engineThreadId: "thread-" + deviceId,
+    principalId: "agent", ownerUserId: OWNER, primaryWorkspaceId: WS, inboundPolicy: "owner_only" as const,
+  });
+  const mixed = buildOwnerHostDirectory({
+    ownerUserId: OWNER, workspaceId: WS, localDeviceId: DEVICE_A, localDeviceRunning: true,
+    devices: [{ ...device, ...inactive }, { ...device, deviceId: DEVICE_A }],
+    bindings: [binding(DEVICE_B, 5), binding(DEVICE_A, 1)],
+    pairedConfigsByDeviceId: new Map(), pairingStatesByDeviceId: new Map([[DEVICE_B, "host_update_required"]]),
+    nowMs: Date.parse("2026-12-10T03:00:10.000Z"),
+  }).snapshot;
+  assert.equal(mixed.hosts[0]?.bindings.length, 1);
+  assert.equal(mixed.hosts[1]?.label, "Studio");
+  assert.equal(mixed.bindingsByPrincipalId.get("agent")?.host.deviceId, DEVICE_A);
+  for (const host of [
+    build(), build({ lastSeenAt: null, createdAt: device.lastSeenAt }),
+    build({ ...inactive, pqV2: { identityKeyId: "kid", hybridFingerprintSha384: "fp" } }),
+  ]) {
+    assert.equal(host.presenceKind, "identity_pending");
+    assert.equal(host.presenceLabel, "Waiting for host");
+    const row = presentOwnerHostRow(host, { directoryLoaded: true });
+    assert.equal(row.badgeTone, "idle");
+    assert.doesNotMatch([row.badgeLabel, row.note].join(" "), /update/i);
+  }
 });
 
 test("countHostsNeedingAttention counts only hosts that need the person and run an agent here", () => {
@@ -471,13 +489,13 @@ test("countHostsNeedingAttention counts only hosts that need the person and run 
 
   const hosts: OwnerHostEntry[] = [
     host("h-pair", { presenceKind: "not_paired", presenceLabel: "Pair host" }),
-    host("h-update", { presenceKind: "host_update_required", updateProven: true }),
     host("h-identity", { presenceKind: "identity_changed" }),
     host("h-key", { presenceKind: "key_revoked" }),
     host("h-limit", { presenceKind: "device_limit" }),
     host("h-sign-in", { presenceKind: "sign_in_required" }),
     // Quiet: only the host can change these, or nothing is wrong.
-    host("h-waiting", { presenceKind: "host_update_required", updateProven: false }),
+    host("h-older", { presenceKind: "older_installation" }),
+    host("h-waiting", { presenceKind: "identity_pending" }),
     host("h-connecting", { presenceKind: "connecting" }),
     host("h-offline", { presenceKind: "offline", paired: true }),
     host("h-online", { presenceKind: "online", paired: true, online: true }),
@@ -487,8 +505,8 @@ test("countHostsNeedingAttention counts only hosts that need the person and run 
     // This computer is managed from its own card.
     host("h-local", { presenceKind: "not_paired", isLocalMac: true }),
   ];
-  assert.equal(countHostsNeedingAttention(snapshot(hosts), scopeKey), 6);
-  assert.equal(countHostsNeedingAttention(snapshot(hosts.slice(6)), scopeKey), 0);
+  assert.equal(countHostsNeedingAttention(snapshot(hosts), scopeKey), 5);
+  assert.equal(countHostsNeedingAttention(snapshot(hosts.slice(5)), scopeKey), 0);
 
   // Another scope, an unloaded directory and a missing scope all count nothing.
   assert.equal(countHostsNeedingAttention(snapshot(hosts), JSON.stringify(["login-a", WS, 2])), 0);
@@ -524,7 +542,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
 
   const poisonedDesktopSnapshot: DesktopDebugLogSnapshot = {
     runtime: "desktop",
-    appVersion: "0.3.39",
+    appVersion: "0.3.40",
     platform: "darwin",
     arch: "arm64",
     entries: [
@@ -577,7 +595,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   });
 
   const serialized = JSON.stringify(viewA);
-  assert.equal(viewA.appVersion, "0.3.39");
+  assert.equal(viewA.appVersion, "0.3.40");
   assert.equal(viewA.keyStatusLabel, "Ready");
   assert.equal(viewA.hosts.length, 1);
   assert.equal(viewA.entries.length, 2);
@@ -971,7 +989,7 @@ test("legacy snapshots without hosting require affirmative owner match and redac
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.39",
+    appVersion: "0.3.40",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId: OTHER_OWNER,
@@ -1189,7 +1207,7 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.39",
+    appVersion: "0.3.40",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId,

@@ -128,7 +128,7 @@ function useFencedLocalHostStatus(refreshTick: number) {
     const read = async () => {
       const current = ++revision;
       const status = await readScopedLocalHost(bridge, runtime.desktopAuth, context, () => active && current === revision);
-      if (active && current === revision && context.isCurrent(workspaceId)) {
+      if (status !== undefined && active && current === revision && context.isCurrent(workspaceId)) {
         setState({ scopeKey, status });
       }
     };
@@ -305,7 +305,6 @@ function HostsAndDevicesSettings() {
   const { runtime, state } = useCompanyWorkspace();
   const shellActions = useCompanyShellActions();
   const directoryCtx = useOptionalOwnerHostDirectory();
-  const remote = useSyncExternalStore(observeRemoteStock, remoteStockEnvironments);
   const [localRefreshTick, setLocalRefreshTick] = useState(0);
   const { bridge, scopeKey, status } = useFencedLocalHostStatus(localRefreshTick);
 
@@ -476,24 +475,22 @@ function HostsAndDevicesSettings() {
     }
   };
 
+  const remotePresenceByHost = directoryCtx?.remotePresenceByHost;
   const hostRows = useMemo(
     () =>
-      directorySnapshot.hosts.map((host) => {
-        const remoteMatch = remote.find((entry) => entry.hostId === host.deviceId);
-        return presentOwnerHostRow(host, {
+      directorySnapshot.hosts.map((host) =>
+        presentOwnerHostRow(host, {
           directoryLoaded: directorySnapshot.directoryLoaded,
-          remotePresence: remoteMatch?.presence ?? null,
-        });
-      }),
-    [directorySnapshot.directoryLoaded, directorySnapshot.hosts, remote],
+          remotePresence: remotePresenceByHost?.get(host.deviceId) ?? null,
+        })),
+    [directorySnapshot, remotePresenceByHost],
   );
 
   const localHostRow = hostRows.find((row) => row.isLocalMac) ?? null;
   const remoteRows = hostRows.filter((row) => !row.isLocalMac);
   const otherRows = bridge ? remoteRows : hostRows;
-  const oldInstallations = otherRows.filter((row) => row.agentCount === 0 &&
-    row.presenceKind === "host_update_required" && row.badgeTone === "needs-you");
-  const visibleRows = otherRows.filter((row) => !oldInstallations.includes(row));
+  const oldInstallations = otherRows.filter((row) => row.presenceKind === "older_installation");
+  const visibleRows = otherRows.filter((row) => row.presenceKind !== "older_installation");
   const verifyClient = visibleRows.some((row) => row.actionKind === "verify_client");
   useEffect(() => {
     if (!verifyClient || verifyingScope !== scopeKey) setVerifyingScope(null);
@@ -506,17 +503,21 @@ function HostsAndDevicesSettings() {
   const removalRow = scopedUi.confirmRemoveDeviceId
     ? (hostRows.find((row) => row.deviceId === scopedUi.confirmRemoveDeviceId && mayRemove(row)) ?? null)
     : null;
-  const removalBindings = removalRow
-    ? (directorySnapshot.hosts.find((host) => host.deviceId === removalRow.deviceId)?.bindings.filter((binding) => !binding.revokedAt) ?? [])
-    : [];
+  const installationAgents = (deviceId: string) => {
+    const host = directorySnapshot.hosts.find((item) => item.deviceId === deviceId);
+    const bindings = host?.bindings.filter((binding) => !binding.revokedAt) ?? [];
+    const agentNames = bindings.flatMap((binding) => {
+      const name = state.roster.find((agent) => agent.ownerUserId === currentUserId &&
+        agent.principalId.toLowerCase() === binding.principalId.toLowerCase())?.name;
+      return name ? [name] : [];
+    });
+    return { agentNames, agentCount: bindings.length };
+  };
   const removalView = removalRow
     ? presentHostRemovalConfirm({
-        hostLabel: removalRow.label,
-        agentNames: removalBindings.flatMap((binding) => {
-          const name = state.roster.find((seat) => seat.principalId.toLowerCase() === binding.principalId.toLowerCase())?.name;
-          return name ? [name] : [];
-        }),
-        agentCount: removalBindings.length,
+        hostLabel: removalRow.presenceKind === "older_installation"
+          ? `${removalRow.label} (older installation)` : removalRow.label,
+        ...installationAgents(removalRow.deviceId),
       })
     : null;
 
@@ -816,13 +817,27 @@ function HostsAndDevicesSettings() {
           <details className="text-sm text-ink-muted">
             <summary className="cursor-pointer p-1">Older installations ({oldInstallations.length})</summary>
             <SettingsGroup>
-              {oldInstallations.map((row) => (
-                <div key={row.deviceId} onContextMenu={hostMenuFor(row)} className="flex items-center gap-3 px-4 py-3">
-                  <span className="min-w-0 flex-1 truncate text-ink">{row.label}</span>
-                  <span className="text-xs">No agents here</span>
-                  {moreActions(row)}
-                </div>
-              ))}
+              {oldInstallations.map((row) => {
+                const { agentNames } = installationAgents(row.deviceId);
+                const seen = directorySnapshot.hosts.find((host) => host.deviceId === row.deviceId)?.lastSeenAt;
+                const lastSeen = seen && Number.isFinite(Date.parse(seen))
+                  ? new Date(seen).toLocaleDateString(undefined, { dateStyle: "medium" }) : null;
+                return (
+                  <div key={row.deviceId} onContextMenu={hostMenuFor(row)} className="flex items-center gap-3 px-4 py-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="truncate font-medium text-ink">{row.label}</span>
+                        {lastSeen && <span className="text-xs">Last seen {lastSeen}</span>}
+                      </div>
+                      <div className="break-words text-xs">
+                        {row.agentCount === 0 ? "No agents here" : agentNames.length === row.agentCount
+                          ? agentNames.join(", ") : row.agentCount === 1 ? "1 agent" : `${row.agentCount} agents`}
+                      </div>
+                    </div>
+                    {moreActions(row)}
+                  </div>
+                );
+              })}
             </SettingsGroup>
           </details>
         )}

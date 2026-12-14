@@ -15,7 +15,7 @@ import { localHostStartFailure, type DesktopLocalHostStatusSnapshot } from "../a
 import type { DesktopLocalHostingState, DesktopLocalHostingStatus } from "../desktop-bridge.ts";
 import type { StatusTone } from "../kit/index.ts";
 import {
-  HOST_IDENTITY_PENDING_LABEL,
+  displayedHostPresence,
   type OwnerHostEntry,
   type OwnerHostPresenceKind,
 } from "./host-directory-view.ts";
@@ -531,48 +531,26 @@ export function presentOwnerHostRow(
     readonly remotePresence?: "connected" | "connecting" | "offline" | null;
   },
 ): OwnerHostRowView {
-  let effectiveKind: OwnerHostPresenceKind = host.presenceKind;
-  if (!host.isLocalMac && host.paired && options.remotePresence) {
-    if (options.remotePresence === "connected") effectiveKind = "online";
-    else if (options.remotePresence === "connecting") effectiveKind = "connecting";
-    else if (options.remotePresence === "offline") effectiveKind = "offline";
-  }
-
-  let badgeLabel = host.presenceLabel;
+  const { presenceKind: effectiveKind, presenceLabel } = displayedHostPresence(host, options.remotePresence);
+  let badgeLabel = presenceLabel;
   let badgeTone: StatusTone = "idle";
   let actionKind: OwnerHostRowActionKind = "none";
   let note: string | null = null;
 
   switch (effectiveKind) {
     case "online":
-      badgeLabel = "Online";
       badgeTone = "working";
       break;
     case "connecting":
-      badgeLabel = "Connecting";
-      badgeTone = "idle";
-      break;
     case "offline":
-      badgeLabel = "Offline";
-      badgeTone = "idle";
       break;
     case "not_paired":
       badgeLabel = "Manual pairing";
       badgeTone = "needs-you";
       actionKind = "pair";
       break;
-    case "host_update_required":
-      if (host.updateProven === false) {
-        // The host has a hybrid identity and has published no account identity. A current build
-        // does that too, so "Update host" would be a guess.
-        badgeLabel = HOST_IDENTITY_PENDING_LABEL;
-        badgeTone = "idle";
-        note = "Waiting for CommonSwarm to finish connecting.";
-      } else {
-        badgeLabel = "Update host";
-        badgeTone = "needs-you";
-        note = `Update CommonSwarm on ${host.label}.`;
-      }
+    case "identity_pending":
+    case "older_installation":
       break;
     case "identity_changed":
       badgeLabel = "Identity changed";
@@ -676,7 +654,6 @@ export function presentHostRemovalConfirm(input: {
 
 export function isRecoverableSidebarHostPresence(kind: OwnerHostPresenceKind): boolean {
   return (
-    kind === "host_update_required" ||
     kind === "identity_changed" ||
     kind === "sign_in_required" ||
     kind === "device_limit" ||

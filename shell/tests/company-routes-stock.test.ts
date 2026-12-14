@@ -144,6 +144,9 @@ test("generated stock router renders company pages and discards view state on wo
     refreshFixtureDirectory(): void;
     failRelay(): void;
     connectBuilder(): void;
+    allowBuilderRetry(): void;
+    switchConnectionWorkspace(): void;
+    changeLocalAssignment(): void;
     finishVerification(outcome: "ok" | "wrong" | "reassigned"): void;
     fixtureMenuCalls: string[][];
     relayPairingChecks: string[];
@@ -372,6 +375,121 @@ test("generated stock router renders company pages and discards view state on wo
 
   const connection = page.locator("[data-agent-connection]");
   const builder = page.locator("[data-pending-thread]", { hasText: "Builder" });
+  await t.test("an older installation with the same name stays in Settings with its agents and last contact", async () => {
+    await page.goto("https://company.test/company/channels?cold=older-installation");
+    await builder.waitFor();
+    const nav = page.locator('[data-slot="nav-column"]');
+    await nav.locator("[data-pending-thread]", { hasText: "Scout" }).waitFor();
+    assert.doesNotMatch(await nav.innerText(), /Update host|Scribe|Older installation|MacBook Pro \(2\)/);
+    await page.goto("https://company.test/settings/hosts?cold=older-installation");
+    const older = page.locator("details").filter({ hasText: "Older installations" });
+    await older.locator("summary").waitFor();
+    assert.equal(await older.getAttribute("open"), null);
+    assert.equal(await page.locator('[data-slot="owner-host-row"]', { hasText: "Scribe" }).count(), 0);
+    await older.locator("summary").click();
+    assert.match(await older.innerText(), /MacBook Pro[\s\S]*Last seen [^\n]*2025[\s\S]*Scribe/);
+    assert.doesNotMatch(await older.innerText(), /No agents|Update host|44444444|thr-previous/);
+    assert.doesNotMatch(await page.locator("body").innerText(), /Update host|Update CommonSwarm on/);
+    await shot("previous-installation");
+  });
+
+  await t.test("an unavailable thread leaves its computer online and retries only the chosen thread", async () => {
+    await page.goto("https://company.test/settings/hosts?cold=mixed-presence");
+    const mini = page.locator('[data-slot="owner-host-row"]').filter({ hasText: "Mac mini" });
+    await builder.getByText("Unavailable").waitFor({ state: "attached" });
+    await mini.getByText("Online", { exact: true }).waitFor();
+    assert.equal(await mini.getAttribute("data-presence"), "online");
+    assert.doesNotMatch(await mini.innerText(), /Offline|Verify|Update host/);
+
+    await page.goto("https://company.test/company/roster?cold=mixed-presence");
+    const failedRow = page.locator('[data-slot="agent-row"]').filter({ hasText: "Builder" });
+    const open = failedRow.getByRole("button", { name: /Open Builder's thread .*unavailable/i });
+    await open.waitFor();
+    assert.match(await failedRow.innerText(), /Mac mini · Online/);
+    await open.click();
+    await connection.getByRole("button", { name: "Try again" }).waitFor();
+    assert.equal(new URL(page.url()).pathname, "/company/roster");
+
+    await page.goto("https://company.test/company/channels?cold=mixed-presence");
+    await builder.getByText("Unavailable").waitFor();
+    await builder.locator('[data-host-presence="online"]').waitFor();
+    const ops = page.locator("[data-pending-thread]", { hasText: "Ops" });
+    assert.doesNotMatch(await ops.innerText(), /Offline|Unavailable|Connecting/);
+    await builder.click();
+    const retry = connection.getByRole("button", { name: "Try again" });
+    await retry.waitFor();
+    assert.match(await connection.innerText(), /Builder[\s\S]*Mac mini[\s\S]*Online[\s\S]*thread is unavailable/);
+    assert.doesNotMatch(await connection.innerText(), /Open CommonSwarm|Offline|Verify|Sign in|Settings/);
+    await shot("mixed-presence");
+    const viewport = page.viewportSize()!;
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot("mixed-narrow");
+      assert.ok((await retry.boundingBox())!.height >= 44);
+      assert.ok(await connection.evaluate((dialog) => dialog.scrollWidth <= dialog.clientWidth));
+    } finally {
+      await page.setViewportSize(viewport);
+    }
+    await retry.click();
+    await connection.getByRole("alert").waitFor();
+    assert.equal(new URL(page.url()).pathname, "/company/channels");
+    await page.evaluate(() => (window as ColdWindow).allowBuilderRetry());
+    await retry.click();
+    await connection.getByRole("button", { name: "Connecting…" }).waitFor();
+    await connectBuilder();
+    await connection.waitFor({ state: "hidden" });
+    assert.equal(new URL(page.url()).pathname, builderPath);
+    await ops.click();
+    await page.waitForURL("**/stock-d2222222-2222-4222-8222-222222222222-1-1/thr-mac-mini-ops");
+  });
+
+  await t.test("a late thread retry cannot navigate after dismissal, a workspace change or an account change", async () => {
+    for (const dismiss of ["close", "workspace", "account"] as const) {
+      await page.goto("https://company.test/company/channels?cold=mixed-presence");
+      await builder.getByText("Unavailable").waitFor();
+      await builder.click();
+      await page.evaluate(() => (window as ColdWindow).allowBuilderRetry());
+      await connection.getByRole("button", { name: "Try again" }).click();
+      await connection.getByRole("button", { name: "Connecting…" }).waitFor();
+      if (dismiss === "close") await page.keyboard.press("Escape");
+      else if (dismiss === "workspace") await page.evaluate(() => (window as ColdWindow).switchConnectionWorkspace());
+      else await page.evaluate(() => (window as ColdWindow).switchFixtureAccountSameWorkspace());
+      await connection.waitFor({ state: "hidden" });
+      await page.evaluate(() => (window as ColdWindow).connectBuilder());
+      if (dismiss === "close") {
+        await builder.getByText("Unavailable").waitFor({ state: "hidden" });
+        await builder.waitFor();
+      } else if (dismiss === "workspace") {
+        await page.waitForFunction(() => (window as ColdWindow).fixtureDirectoryReady);
+        assert.equal(await builder.count(), 0);
+      } else {
+        await page.locator('[data-agent-host-label="Linux Box"]').waitFor();
+      }
+      assert.equal(new URL(page.url()).pathname, "/company/channels");
+      assert.equal(await activeBuilder.count(), 0);
+    }
+  });
+
+  await t.test("a failed local registration cannot mark the same identity on another computer or a new assignment", async () => {
+    await page.goto("https://company.test/company/channels?cold=local-failure");
+    const local = builder.filter({ hasText: "MacBook Pro" });
+    const away = builder.filter({ hasText: "Mac mini" });
+    await away.locator('[data-host-presence="online"]').waitFor();
+    await local.click();
+    await local.getByText("Unavailable").waitFor();
+    assert.deepEqual(await page.evaluate(() => (window as ColdWindow).fixtureMenuCalls
+      .filter(([action]) => action === "local-rejected")), [["local-rejected", "thr-macbook-scout"]]);
+    assert.doesNotMatch(await away.innerText(), /Offline|Unavailable/);
+    assert.equal(new URL(page.url()).pathname, "/company/channels");
+    await page.evaluate(() => (window as ColdWindow).changeLocalAssignment());
+    await local.getByText("Unavailable").waitFor({ state: "hidden" });
+    await local.waitFor();
+    assert.equal(await connection.count(), 0);
+    await away.click();
+    await activeBuilder.waitFor();
+    assert.equal(new URL(page.url()).pathname, builderPath);
+  });
+
   await t.test("Web returns to the chosen agent only when the account directory still has that exact binding", async () => {
     for (const cold of ["verified-stale", "verified"]) {
       await page.goto("https://company.test/company/channels?cold=" + cold);
@@ -1635,7 +1753,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.39",
+              appVersion: "0.3.40",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1951,7 +2069,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.39",
+            appVersion: "0.3.40",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,

@@ -569,7 +569,7 @@ test("buildOwnerHostDirectory maps all PR 3 presence states and includes only re
     [
       ["online", "Online"],
       ["connecting", "Connecting"],
-      ["host_update_required", "Update host"],
+      ["identity_pending", "Waiting for host"],
       ["not_paired", "Pair host"],
       ["identity_changed", "Identity changed"],
       ["sign_in_required", "Verification needed"],

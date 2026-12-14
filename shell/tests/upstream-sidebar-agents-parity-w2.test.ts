@@ -670,8 +670,17 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     const w = window as unknown as Record<string, unknown>;
     const dispatches: string[] = [];
     w.__w2StockLog = { registers, releasedRefs, httpCalls, wsCalls, dispatches };
+    const opsReady = Promise.withResolvers<void>();
+    w.releaseOps = () => opsReady.resolve();
+    const statusListeners = new Set<() => void>();
+    let staleStatus = false;
+    w.setStaleHostStatus = (stale: boolean) => {
+      staleStatus = stale;
+      for (const refresh of statusListeners) refresh();
+    };
     w.commonswarmDesktop = {
       getLocalHostStatus() {
+        if (staleStatus) return Promise.resolve({ ok: false, error: { code: "stale_context" } });
         return Promise.resolve({
           ok: true,
           data: {
@@ -701,8 +710,9 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
           },
         });
       },
-      onLocalHostStatusChanged() {
-        return () => {};
+      onLocalHostStatusChanged(refresh: () => void) {
+        statusListeners.add(refresh);
+        return () => statusListeners.delete(refresh);
       },
       detectLocalProviders() {
         return Promise.resolve({ ok: true, data: [] });
@@ -733,10 +743,11 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
           reference,
           environmentId: spec.envId,
         });
-        return Promise.resolve({
+        const ready = threadId === "thr-mac-mini-ops" ? opsReady.promise : Promise.resolve();
+        return ready.then(() => ({
           ok: true,
           data: { reference, environmentId: spec.envId },
-        });
+        }));
       },
       release(input: { reference: string; foregroundOnly?: boolean }) {
         if (input.foregroundOnly) return Promise.resolve({ ok: true, data: undefined });
@@ -922,11 +933,70 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
 
   const nav = page.locator('[data-slot="nav-column"]');
 
-  // Wait for upstream Sidebar.tsx to mount pooled threads from both Builder and Ops!
   await page.locator('[data-thread-item$=":thr-mac-mini-builder"]').waitFor({ timeout: 10_000 });
-  await page.locator('[data-thread-item$=":thr-mac-mini-ops"]').waitFor({ timeout: 10_000 });
+  await t.test("a late connection replaces its placeholder without leaving a fading copy", async () => {
+    const waiting = nav.locator("[data-pending-thread]", { hasText: "Ops" });
+    await waiting.waitFor();
+    const ended = await nav.evaluateHandle((column) => {
+      let duplicate = false;
+      const observer = new MutationObserver(() => {
+        if (column.querySelector('[data-thread-item$=":thr-mac-mini-ops"]') &&
+            [...column.querySelectorAll("[data-pending-thread]")].some((node) => node.textContent?.startsWith("Ops"))) {
+          duplicate = true;
+        }
+      });
+      observer.observe(column, { childList: true, subtree: true });
+      (window as unknown as { releaseOps: () => void }).releaseOps();
+      return () => { observer.disconnect(); return duplicate; };
+    });
+    await nav.locator('[data-thread-item$=":thr-mac-mini-ops"]').waitFor({ timeout: 10_000 });
+    const duplicated = await ended.evaluate((finish) => finish());
+    await ended.dispose();
+    assert.equal(duplicated, false);
+    assert.equal(await waiting.count(), 0);
+  });
   await page.locator('[data-thread-item$=":thr-extra-woke"]').waitFor({ timeout: 10_000 });
   await page.locator('[data-thread-item$=":thr-extra-done"]').waitFor({ timeout: 10_000 });
+
+  await t.test("a missed host read on first open cannot replace the agent list or reset scroll", async () => {
+    const builder = nav.locator('[data-thread-item$=":thr-mac-mini-builder"]');
+    await page.waitForTimeout(550); // Upstream's initial layout-shift guard.
+    await builder.evaluate((row) => row.scrollIntoView({ block: "center" }));
+    const read = await nav.evaluateHandle((column) => {
+      const viewport = column.querySelector('[data-slot="scroll-area-viewport"]')!;
+      const selector = "[data-thread-item], [data-pending-thread], [data-channel-id]";
+      const original = [...column.querySelectorAll(selector)];
+      const scroll = viewport.scrollTop;
+      const log = (window as unknown as { __w2StockLog: { releasedRefs: string[] } }).__w2StockLog;
+      const releases = log.releasedRefs.length;
+      const observed = { moved: false, replaced: false, released: false };
+      const check = () => {
+        const rows = column.querySelectorAll(selector);
+        observed.moved ||= Math.abs(scroll - viewport.scrollTop) > 1;
+        observed.replaced ||= !viewport.isConnected || rows.length !== original.length ||
+          original.some((node, i) => rows[i] !== node);
+        observed.released ||= log.releasedRefs.length !== releases;
+      };
+      const observer = new MutationObserver(check);
+      observer.observe(column, { childList: true, subtree: true });
+      return () => { observer.disconnect(); check(); return observed; };
+    });
+    const status = (stale: boolean) => page.evaluate(async (value) => {
+      (window as unknown as { setStaleHostStatus: (stale: boolean) => void }).setStaleHostStatus(value);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    }, stale);
+    await builder.click();
+    await page.waitForURL("**/env-local-builder/thr-mac-mini-builder");
+    await status(true);
+    await status(false);
+    const observed = await read.evaluate((finish) => finish());
+    await read.dispose();
+    const route = new URL(page.url()).pathname;
+    await nav.locator('[data-channel-id="ch-launch"]').click();
+    await page.waitForURL("**/company/channels");
+    assert.deepEqual(observed, { moved: false, replaced: false, released: false });
+    assert.equal(route, "/env-local-builder/thr-mac-mini-builder");
+  });
 
   await t.test("single scroll container, four ordered sections, zero Agent threads heading, zero machine rows", async () => {
     const structure = await page.evaluate(() => {
@@ -1124,8 +1194,8 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
       const top = document.querySelector('[data-channel-id="ch-launch"]')!.getBoundingClientRect().top;
       const viewport = document.querySelector('[data-slot="nav-column"] [data-slot="scroll-area-viewport"]')!;
       return {
-        contents: [...document.querySelectorAll("[data-thread-item], [data-seat-row]")].map(
-          (row) => row.getAttribute("data-thread-item") ?? row.getAttribute("data-seat-row")),
+        contents: [...document.querySelectorAll("[data-thread-item], [data-pending-thread]")].map(
+          (row) => row.getAttribute("data-thread-item") ?? row.textContent),
         channelOffset: Math.round(top + viewport.scrollTop),
         expanded: [...document.querySelectorAll('[data-testid$="-shelf-toggle"][aria-expanded="true"]')].map(
           (row) => row.getAttribute("data-testid")),

@@ -1,7 +1,7 @@
 import { createContext, useContext, type ReactElement, type ReactNode } from "react";
 import type { AgentRemovalQuestion, AgentStatusIndicator } from "../../../../packages/runtime/src/index.ts";
 import type { NavMenuActionId, NavMenuItem, NavMenuPlace } from "../shell/nav-menus.ts";
-import type { OwnerHostDirectorySnapshot } from "./host-directory-view.ts";
+import type { OwnerHostDirectorySnapshot, RemoteStockCandidate } from "./host-directory-view.ts";
 
 export type CompanySettingsSectionId = "workspace" | "accounts" | "hosts" | "local-providers" | "control-keys" | "debug";
 
@@ -27,6 +27,7 @@ export interface CompanyShellDialogActions {
 
 export interface OwnerHostDirectoryContextValue {
   readonly snapshot: OwnerHostDirectorySnapshot;
+  readonly remotePresenceByHost: ReadonlyMap<string, RemoteStockCandidate["presence"]>;
   readonly refresh: () => void;
   readonly pending?: boolean;
 }

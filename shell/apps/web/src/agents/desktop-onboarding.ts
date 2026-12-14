@@ -391,13 +391,14 @@ export function detectDesktopOnboardingBridge(
 }
 
 /** Workspace changes are optimistic in the renderer. Wait for main to catch up
- * and retry a missed status once, always under the original account and view. */
+ * and retry once under the original account and view. A missed read (undefined)
+ * is distinct from a refusal or a superseded view (null). */
 export async function readScopedLocalHost(
   bridge: Pick<DesktopOnboardingBridgeLike, "getLocalHostStatus">,
   auth: Pick<DesktopAuthController, "waitForPendingSync"> | undefined,
   pinned: PinnedAccountContext,
   active: () => boolean,
-): Promise<DesktopLocalHostStatusSnapshot | null> {
+): Promise<DesktopLocalHostStatusSnapshot | null | undefined> {
   const { loginId, workspaceId, viewGeneration } = pinned;
   const current = () => active() && pinned.isCurrent(workspaceId);
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -408,7 +409,7 @@ export async function readScopedLocalHost(
     if (result?.ok) return result.data;
     if (result && result.error?.code !== "stale_context") return null;
   }
-  return null;
+  return undefined;
 }
 
 export function selectDefaultInstalledProvider(

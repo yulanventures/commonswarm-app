@@ -462,7 +462,7 @@ export async function bootstrapWebShell() {
     }));
     return { callbackMode: "loopback" };
   };
-  if (needsVerification) {
+  if (needsVerification || cold === "mixed-presence" || cold === "local-failure" || cold === "older-installation") {
     setFixtureHostDirectory("mixed");
     const initial = directoryFixture!;
     const localMini = cold === "stopped";
@@ -502,25 +502,67 @@ export async function bootstrapWebShell() {
       commonswarmStock: {
         onEvent: () => () => {},
         http: unused, open: unused, close: unused, release: unused, cancel: unused, send: unused,
-        async register({ threadId }: { threadId: string }) {
+        async register({ threadId, foreground }: { threadId: string; foreground?: boolean }) {
+          if (cold === "local-failure" && foreground !== false && threadId) menuCalls.push(["local-rejected", threadId]);
           return threadId === "thr-mac-mini-builder"
             ? { ok: true, data: { reference: "live", environmentId: "env-builder" } } : { ok: false };
         },
       },
     });
+    const olderId = "44444444-4444-4444-8444-444444444444";
+    const previous = cold === "older-installation";
+    if (previous) patch({
+      roster: state.roster.map((agent) => agent.name === "Scribe" ? { ...agent, isThreadAgent: true } : agent),
+    });
     directoryFixture = {
       ...initial,
+      ...(cold === "local-failure" ? { bindings: [
+        initial.bindings[0]!, { ...initial.bindings[2]!, principal_id: initial.bindings[0]!.principal_id },
+      ] } : {}),
+      ...(previous ? { bindings: [
+        ...initial.bindings, {
+          ...initial.bindings[2], device_id: olderId, binding_id: "d5555555-5555-4555-8555-555555555555",
+          principal_id: "c5555555-5555-4555-8555-555555555555", engine_thread_id: "thr-previous-scribe",
+        },
+      ] } : {}),
       devices: [
         { ...initial.devices[0], ...(cold === "verify-offline" ? { last_seen_at: null } : {}) },
         initial.devices[1]!,
-        { ...initial.devices[1], device_id: "33333333-3333-4333-8333-333333333333", label: "Old laptop", last_seen_at: null },
+        { ...initial.devices[1], device_id: olderId, label: previous ? "MacBook Pro" : "Old laptop",
+          last_seen_at: previous ? "2025-12-05T14:00:00.000Z" : null, created_at: "2025-12-01T00:00:00.000Z" },
       ],
     };
     const gate = Promise.withResolvers<void>();
+    let canRetry = false;
+    if (cold === "mixed-presence" || cold === "local-failure") {
+      Object.assign(window, {
+        allowBuilderRetry() { canRetry = true; },
+        switchConnectionWorkspace() {
+          viewGeneration += 1;
+          const workspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc";
+          flushSync(() => patch({
+            activeWorkspaceId: workspaceId,
+            workspaces: [{ ...state.workspaces[0]!, workspaceId, name: "Next workspace" }],
+          }));
+          for (const notify of accountListeners) notify();
+        },
+        changeLocalAssignment() {
+          const current = directoryFixture!;
+          directoryFixture = { ...current, bindings: current.bindings.map((row) =>
+            row.device_id === local.device_id ? { ...row, binding_epoch: 2 } : row) };
+          for (const notify of events) notify();
+        },
+      });
+    }
     StockRelayConnection.prototype.connect = async function () {
       Object.assign(window, { connectBuilder: gate.resolve });
       const { bindingId, bindingEpoch, deviceGeneration } = this["options"].target;
-      await gate.promise;
+      if (cold === "mixed-presence") {
+        if (bindingId === initial.bindings[0]!.binding_id) {
+          if (!canRetry) throw new Error("Thread unavailable");
+          await gate.promise;
+        }
+      } else if (cold !== "local-failure") await gate.promise;
       return { reference: "fixture", environmentId: `stock-${bindingId}-${bindingEpoch}-${deviceGeneration}` };
     };
   }
@@ -600,7 +642,9 @@ export async function bootstrapWebShell() {
   }
   const resolveFixturePairing = async (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => {
     relayPairingChecks.push(host.deviceId);
-    if (host.label === "Old laptop") return { kind: "host_update_required" as const };
+    if (host.deviceId === "44444444-4444-4444-8444-444444444444") {
+      return { kind: "host_update_required" as const };
+    }
     if (needsVerification) return { kind: "sign_in_required" as const };
     if (directoryFixture?.pendingDeviceIds?.has(host.deviceId)) {
       return { kind: "pending" as const };

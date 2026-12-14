@@ -17,7 +17,7 @@ type Directory = Pick<
   MobileStockDirectoryStatus,
   "scopeKey" | "threads" | "pairingStatesByDeviceId"
 > & {
-  devices?: readonly { deviceId: string; label: string }[];
+  devices?: readonly { deviceId: string; label: string; olderInstallation?: boolean }[];
 };
 type ThreadSummary = {
   environmentId: string;
@@ -46,6 +46,32 @@ export interface InboxRow {
 
 const id = (value?: string | null) => value?.trim().toLowerCase() ?? "";
 
+export function sameThreadBinding(a: MobileThreadBinding, b: MobileThreadBinding): boolean {
+  return a.environmentId === b.environmentId && a.deviceId === b.deviceId &&
+    a.principalId === b.principalId && a.threadId === b.threadId;
+}
+
+export interface ThreadOpenAttempt {
+  readonly binding: MobileThreadBinding;
+  readonly scope: string;
+  readonly visit: number;
+  readonly requestId: number;
+  readonly failed?: boolean;
+}
+
+/** A failure belongs to the tapped row, only while it is still unavailable. */
+export function currentThreadAttempt(
+  attempt: ThreadOpenAttempt | null,
+  scope: string | null,
+  visit: number,
+  rows: readonly InboxRow[],
+) {
+  if (!attempt || scope !== attempt.scope || visit !== attempt.visit) return null;
+  const row = rows.find((item) =>
+    item.target.kind === "thread" && sameThreadBinding(item.target.binding, attempt.binding));
+  return row && (!attempt.failed || row.detail) ? attempt : null;
+}
+
 export function threadRegistration<T extends RegistryRow>(
   binding: MobileThreadBinding,
   scope: string | null,
@@ -58,13 +84,7 @@ export function threadRegistration<T extends RegistryRow>(
     status.pairingStatesByDeviceId[binding.deviceId] !== "ready"
   )
     return null;
-  const matches = status.threads.some(
-    (row) =>
-      row.environmentId === binding.environmentId &&
-      row.deviceId === binding.deviceId &&
-      row.principalId === binding.principalId &&
-      row.threadId === binding.threadId,
-  );
+  const matches = status.threads.some((row) => sameThreadBinding(row, binding));
   if (!matches) return null;
   const entry = registry.find(
     (row) =>
@@ -93,7 +113,7 @@ export function connectionIssue(state: StockRelayPairingKind | undefined): strin
     case "identity_changed":
       return "Computer identity changed";
     case "host_update_required":
-      return "Update CommonSwarm on this computer";
+      return "Waiting for computer";
     case "key_revoked":
       return "Device access revoked";
     case "device_limit":
@@ -162,23 +182,31 @@ export function mobileInbox(input: {
   const seen = new Set<string>();
   const people = new Set<string>([id(input.viewerId), ""]);
   if (scope && scope === status.scopeKey) {
-    for (const binding of status.threads) {
+    const devices = new Map(status.devices?.map((device) => [device.deviceId, device]));
+    const connectedComputers = new Set<string>();
+    const current = status.threads.flatMap((binding) => {
       const agent = owned.get(id(binding.principalId));
+      const computer = devices.get(binding.deviceId);
       if (
         !agent ||
+        computer?.olderInstallation ||
         !id(binding.principalId) ||
         !binding.threadId.trim() ||
         seen.has(binding.environmentId) ||
         input.isChannelOnly?.(binding.environmentId)
       )
-        continue;
+        return [];
       seen.add(binding.environmentId);
       const entry = threadRegistration(binding, scope, status, registry);
+      if (entry?.presence === "connected") connectedComputers.add(binding.deviceId);
+      return [{ binding, agent, computer, entry }];
+    });
+    for (const { binding, agent, computer, entry } of current) {
       const shell =
         entry?.presence === "connected" &&
         input.threads.find((t) => t.environmentId === entry.id && t.id === entry.threadId);
-      const computer = status.devices?.find((device) => device.deviceId === binding.deviceId);
       const issue = connectionIssue(status.pairingStatesByDeviceId[binding.deviceId]);
+      const offline = connectedComputers.has(binding.deviceId) ? "Unavailable" : "Offline";
       rows.push({
         key: "thread:" + binding.environmentId,
         title: (shell && shell.title.trim()) || agent.name,
@@ -186,7 +214,7 @@ export function mobileInbox(input: {
         detail:
           entry?.presence === "connected"
             ? null
-            : (issue ?? (entry?.presence === "offline" ? "Offline" : "Connecting")),
+            : (issue ?? (entry?.presence === "offline" ? offline : "Connecting")),
         agent: true,
         time: Date.parse((shell && shell.updatedAt) || "") || 0,
         unreadCount: shell && shell.unread ? 1 : 0,

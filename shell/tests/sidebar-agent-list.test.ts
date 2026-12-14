@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { isPeopleConversation } from "../packages/runtime/src/sidebar-direct-messages.ts";
 import { nativeSidebarThreads, ownerThreadCandidates, threadsAwaitingShell, workspaceAgentThreads } from "../apps/web/src/shell/agent-threads.ts";
+import { reconcileLocalThreadBindings } from "../apps/web/src/company/local-thread-bindings.ts";
 import {
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT, findConnectingRemoteStockCandidate, resolveDirectAgentRemoteNavigation,
   type OwnerHostEntry,
@@ -35,6 +36,38 @@ const base: Parameters<typeof workspaceAgentThreads>[0] = {
   local: [], registrations: [], directory, remote: [remote], isChannelOnly: () => false,
 };
 
+test("a partial local refresh may only narrow the last confirmed list for this view", () => {
+  const current = { state: "running", deviceId: "mini", deviceGeneration: 2, ownerUserId: "viewer" } as const;
+  const hosting = {
+    ...current, ownedByThisAccount: true, hostProfile: "embedded", pairingMode: "account_auto", pairingModeExplicit: true,
+  } as const;
+  const extra = { ...placement, bindingId: "other", principalId: "other", engineThreadId: "second" };
+  const refresh = (device: Parameters<typeof reconcileLocalThreadBindings>[1], rows?: readonly AgentThreadBindingDescriptor[]) =>
+    reconcileLocalThreadBindings([placement], device, rows, "viewer", "workspace");
+  assert.deepEqual(refresh(undefined, [extra, placement]), [placement]);
+  assert.deepEqual(refresh(current), [placement]);
+  assert.deepEqual(refresh(current, [placement, extra]), [placement, extra]);
+  assert.deepEqual(refresh({ ...current, deviceId: null, deviceGeneration: null, hosting }, [placement]), [placement]);
+  assert.deepEqual(reconcileLocalThreadBindings([], undefined, [placement], "viewer", "workspace"), []);
+  assert.deepEqual(refresh(undefined, []), []);
+  for (const change of [
+    { revokedAt: "now" }, { ownerUserId: "another" }, { primaryWorkspaceId: "another" }, { deviceGeneration: 3 },
+    { bindingEpoch: 2 }, { deviceId: "laptop" }, { principalId: "other" }, { engineThreadId: "other" },
+    { bindingId: "another" }, { channelWakeOnly: true },
+  ]) assert.deepEqual(refresh(undefined, [{ ...placement, ...change }]), [], JSON.stringify(change));
+  for (const device of [
+    null, { ...current, state: "stopped" }, { ...current, deviceGeneration: 3 }, { ...current, deviceId: "another" },
+    { ...current, enrollmentRevoked: true }, { ...current, ownerUserId: "another" },
+    { ...current, hosting: { ...hosting, state: "revoked" } },
+    { ...current, hosting: { ...hosting, deviceId: "other" } },
+    { ...current, hosting: { ...hosting, deviceGeneration: 3 } },
+    { ...current, hosting: { ...hosting, ownedByThisAccount: false } },
+  ] as const) {
+    assert.deepEqual(refresh(device), []);
+    assert.deepEqual(refresh(device, [placement]), []);
+  }
+});
+
 test("the sidebar only admits a native thread, even when CLI, MCP and human names match", () => {
   const result = workspaceAgentThreads(base);
   assert.deepEqual(result.roster.map((r) => r.principalId), ["desktop"]);
@@ -45,6 +78,7 @@ test("the sidebar only admits a native thread, even when CLI, MCP and human name
   for (const patch of [{ scopeKey: "" }, { scopeKey: "next" }, { viewerId: "other" }, { roster: [] }]) {
     const stale = workspaceAgentThreads({ ...base, ...patch });
     assert.equal(stale.environments.size, 0);
+    assert.equal(stale.remotePresenceByHost.size, 0);
     assert.equal(stale.byPrincipalId.size, 0);
   }
 });
@@ -69,11 +103,13 @@ test("a pending computer or a channel-only broker decision cannot become a DM or
   const denied = workspaceAgentThreads({ ...base, isChannelOnly: (key) => key === id });
   assert.equal(denied.byPrincipalId.get("desktop")?.channelOnly, true);
   assert.equal(denied.environments.size, 0);
+  assert.equal(denied.remotePresenceByHost.size, 0);
   const revoked = workspaceAgentThreads({ ...base, directory: {
     ...directory, hosts: [{ ...host, bindings: [{ ...placement, revokedAt: "yesterday" }] }],
   }});
   assert.equal(revoked.byPrincipalId.size, 0);
   assert.equal(revoked.environments.size, 0);
+  assert.equal(revoked.remotePresenceByHost.size, 0);
 });
 
 test("skip stale owner bindings before requesting local registrations or remote tickets", () => {
@@ -96,6 +132,42 @@ test("the admission must match the exact live placement, generation, thread and 
       ...directory, hosts: [{ ...host, bindings: [{ ...placement, ...patch }] }],
     }});
     assert.equal(result.environments.size, 0, JSON.stringify(patch));
+    assert.equal(result.remotePresenceByHost.size, 0, JSON.stringify(patch));
+  }
+});
+
+test("a computer stays online when another thread fails, in either order, without lending it access", () => {
+  const other = { ...placement, principalId: "ops", engineThreadId: "ops-thread",
+    bindingId: "d2222222-2222-4222-8222-222222222222" };
+  const offline = { ...remote, presence: "offline" as const };
+  const ops = { ...remote, seatId: "ops", id: remoteStockEnvironmentId(other.bindingId, 1, 2),
+    threadId: other.engineThreadId };
+  for (const bindings of [[placement, other], [other, placement]]) {
+    const computer = { ...host, online: false, presenceKind: "offline" as const, bindings };
+    const pair = { ...base, directory: { ...directory, hosts: [computer] }, roster: [agent("desktop"), agent("ops")] };
+    for (const presence of ["connected", "connecting", "offline"] as const) {
+      const second = { ...ops, presence };
+      for (const entries of [[offline, second], [second, offline]]) {
+        const result = workspaceAgentThreads({ ...pair, remote: entries });
+        assert.equal(result.remotePresenceByHost.get(host.deviceId), presence);
+        assert.equal(result.environments.has(id), false);
+        assert.equal(result.environments.has(ops.id), presence === "connected");
+        assert.deepEqual(resolveDirectAgentRemoteNavigation({
+          scopeKey, hostDirectory: pair.directory, principalId: "desktop",
+          placement: result.byPrincipalId.get("desktop")!, remote: entries,
+        }), { kind: "none" });
+      }
+    }
+    for (const patch of [{ roster: [agent("desktop")] }, { isChannelOnly: (key: string) => key === ops.id }]) {
+      const result = workspaceAgentThreads({ ...pair, remote: [offline, ops], ...patch });
+      assert.equal(result.remotePresenceByHost.get(host.deviceId), "offline");
+    }
+    for (const patch of [{ isLocalMac: true }, { paired: false }, { presenceKind: "identity_changed" as const }]) {
+      const result = workspaceAgentThreads({ ...pair, remote: [offline, ops], directory: {
+        ...directory, hosts: [{ ...computer, ...patch }],
+      } });
+      assert.equal(result.remotePresenceByHost.size, 0);
+    }
   }
 });
 
@@ -176,6 +248,8 @@ test("two computers for one identity keep independent destinations through a rec
     hostId: other.deviceId, threadId: "work", presence: "connecting" as const };
   const both = { ...directory, hosts: [host, laptop] };
   const result = workspaceAgentThreads({ ...base, directory: both, remote: [remote, away] });
+  assert.equal(result.remotePresenceByHost.get("mini"), "connected");
+  assert.equal(result.remotePresenceByHost.get("laptop"), "connecting");
   assert.equal(result.byPrincipalId.get("desktop"), undefined, "a channel click cannot guess a computer");
   const pending = threadsAwaitingShell(result, (env) => env === id);
   assert.deepEqual(pending.map((row) => row.hostLabel), ["MacBook"]);

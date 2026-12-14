@@ -9,7 +9,7 @@ import {
   Button, Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle,
 } from "../kit/index.ts";
 import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
-import { formatOwnerDirectoryScopeKey, hostAwaitsIdentity, type OwnerHostEntry } from "./host-directory-view.ts";
+import { formatOwnerDirectoryScopeKey, type OwnerHostEntry } from "./host-directory-view.ts";
 import { mapLocalOwnerActionError } from "./hosts-settings-model.ts";
 import { useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
 
@@ -21,6 +21,8 @@ type ConnectionTarget = {
   readonly name: string;
   readonly selection: string;
   readonly host: OwnerHostEntry;
+  readonly computerConnected: boolean;
+  readonly retryThread?: () => Promise<void>;
   readonly localStatus: DesktopLocalHostStatusSnapshot | null;
   readonly bridge: DesktopOnboardingBridgeLike | null;
 };
@@ -38,7 +40,7 @@ export function AgentConnectionDialog({
 }) {
   const { runtime, state } = useCompanyWorkspace();
   const scope = useCompanyContextScopeKey();
-  const [busy, setBusy] = useState<"verify" | "resume" | null>(null);
+  const [busy, setBusy] = useState<"verify" | "resume" | "retry" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [verified, setVerified] = useState(false);
   const working = useRef(false);
@@ -57,17 +59,26 @@ export function AgentConnectionDialog({
   const canResume = Boolean(target?.bridge?.resumeHostingOnThisMac && (paused || startFailed || stopped));
   const verify = !host || (!local && host.presenceKind === "sign_in_required");
   const client = verificationTitle(Boolean(runtime.desktopAuth));
-  const older = host?.presenceKind === "host_update_required" && !hostAwaitsIdentity(host);
-  const offline = host && !host.online;
+  const connected = target?.computerConnected;
+  const offline = host && !host.online && !connected;
   const waitingForHost = local && (localStatus?.state === "starting" || localStatus?.state === "stopping");
-  const instruction = local
-    ? paused ? "Hosting is paused on this Mac." : startFailed ? "CommonSwarm couldn’t start your agents on this Mac." : (waitingForHost
-      ? "This Mac is restarting its agent service." : host.online
-        ? "This Mac hasn’t connected to the thread yet." : "This Mac isn’t hosting agents right now.")
-    : older ? `Update CommonSwarm on ${host.label} to open this agent.`
-      : offline ? `Open CommonSwarm on ${host.label} and keep that computer awake.`
-        : verify ? null : host && hostAwaitsIdentity(host) ? `CommonSwarm is starting on ${host.label}.`
-          : "Waiting for the agent to connect.";
+  function connectionInstruction() {
+    if (!host) return null;
+    if (local) {
+      if (paused) return "Hosting is paused on this Mac.";
+      if (startFailed) return "CommonSwarm couldn’t start your agents on this Mac.";
+      if (waitingForHost) return "This Mac is restarting its agent service.";
+      return host.online ? "This Mac hasn’t connected to the thread yet." : "This Mac isn’t hosting agents right now.";
+    }
+    if (target?.retryThread) return error ? null : "This agent’s thread is unavailable.";
+    if (offline) return `Open CommonSwarm on ${host.label} and keep that computer awake.`;
+    if (verify) return null;
+    if (host.presenceKind === "identity_pending") return `Waiting for CommonSwarm on ${host.label} to connect.`;
+    return "Waiting for the agent to connect.";
+  }
+  const instruction = connectionInstruction();
+  const actionLabel = canResume ? (paused ? "Resume hosting" : "Start agents on this Mac")
+    : target?.retryThread ? "Try again" : "Check again";
   const pin = () => {
     const context = runtime.accounts.pinContext();
     return context?.workspaceId && context.isCurrent() &&
@@ -138,6 +149,21 @@ export function AgentConnectionDialog({
     }
   };
 
+  const retryThread = async () => {
+    const pinned = pin();
+    if (!pinned || working.current || !target?.retryThread) return;
+    working.current = true;
+    setBusy("retry");
+    try {
+      await target.retryThread();
+    } catch {
+      if (pinned.isCurrent()) setError("The thread still couldn’t connect.");
+    } finally {
+      working.current = false;
+      setBusy(null);
+    }
+  };
+
   const Icon = local ? LaptopIcon : MonitorIcon;
   const identity = account?.email || account?.label;
   return (
@@ -150,7 +176,7 @@ export function AgentConnectionDialog({
               <Icon aria-hidden="true" className="size-4 shrink-0" />
               <span className="truncate">{host.label}</span>
               <span aria-hidden="true">·</span>
-              <span className="shrink-0">{local ? "This Mac" : offline ? "Offline" : "Recently active"}</span>
+              <span className="shrink-0">{local ? "This Mac" : connected ? "Online" : offline ? "Offline" : "Recently active"}</span>
             </DialogDescription>
           )}
         </DialogHeader>
@@ -172,11 +198,15 @@ export function AgentConnectionDialog({
         </DialogPanel>
         {(!verify || (verified && !refreshing)) &&
           <DialogFooter>
-            <Button tone="quiet" size="sm" onClick={onClose}>Close</Button>
-            <Button tone="primary" size="sm" disabled={Boolean(busy || refreshing || waitingForHost)}
-              onClick={() => { setError(null); if (canResume) void resume(); else onRefresh(); }}>
-              {busy === "resume" ? "Starting…" : refreshing ? "Checking…" : canResume
-                ? paused ? "Resume hosting" : "Start agents on this Mac" : "Check again"}
+            <Button tone="quiet" size="sm" className="max-sm:min-h-touch" onClick={onClose}>Close</Button>
+            <Button tone="primary" size="sm" className="max-sm:min-h-touch" disabled={Boolean(busy || refreshing || waitingForHost)}
+              onClick={() => {
+                setError(null);
+                if (canResume) void resume();
+                else if (target?.retryThread) void retryThread();
+                else onRefresh();
+              }}>
+              {busy === "resume" ? "Starting…" : busy === "retry" ? "Connecting…" : refreshing ? "Checking…" : actionLabel}
             </Button>
           </DialogFooter>}
       </DialogPopup>

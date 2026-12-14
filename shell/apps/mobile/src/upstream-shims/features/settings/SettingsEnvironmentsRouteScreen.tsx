@@ -25,6 +25,7 @@ export function SettingsEnvironmentsRouteScreen() {
   const [pinnedHosts, setPinnedHosts] =
     useState<MobileScopedValue<readonly PinnedHostIdentity[]>>(NO_PINS);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [showEarlierFor, setShowEarlierFor] = useState<string | null>(null);
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
 
   const expectedContext = useMemo(
@@ -86,6 +87,11 @@ export function SettingsEnvironmentsRouteScreen() {
     ],
   );
   const directoryInScope = currentScopeKey !== null && stockStatus.scopeKey === currentScopeKey;
+  // The full card owns the fingerprint and Unpin action. Keep those
+  // controls available even if a saved pin outlives its installation.
+  const current = rows.filter((row) => !row.olderInstallation || row.isPinned);
+  const earlier = rows.filter((row) => row.olderInstallation && !row.isPinned);
+  const expanded = directoryInScope && showEarlierFor === currentScopeKey;
 
   const handleUnpin = (deviceId: string, label: string) => {
     if (!host || !expectedContext || busyDeviceId) return;
@@ -175,7 +181,7 @@ export function SettingsEnvironmentsRouteScreen() {
           </Text>
         </View>
       ) : (
-        rows.map((row) => (
+        current.map((row) => (
           <View
             key={row.deviceId}
             style={{
@@ -267,6 +273,28 @@ export function SettingsEnvironmentsRouteScreen() {
             ) : null}
           </View>
         ))
+      )}
+      {earlier.length > 0 && (
+        <>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            onPress={() => setShowEarlierFor(expanded ? null : currentScopeKey)}
+            style={{ minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+          >
+            <Text style={{ color: "#c5ccd6", fontSize: 14 }}>Older installations ({earlier.length})</Text>
+            <Text style={{ color: "#969ba5", fontSize: 13 }}>{expanded ? "Hide" : "Show"}</Text>
+          </Pressable>
+          {expanded && earlier.map((row) => (
+            <View key={row.deviceId} style={{ gap: 4 }}>
+              <Text style={{ color: "#c5ccd6", fontWeight: "600" }}>{row.label}</Text>
+              <Text style={{ color: "#969ba5", fontSize: 12 }}>
+                {row.activeBindings === 1 ? "1 agent" : `${row.activeBindings} agents`}
+                {row.lastSeenAt ? ` · Last seen ${formatCompactTimestamp(row.lastSeenAt)}` : ""}
+              </Text>
+            </View>
+          ))}
+        </>
       )}
     </ScrollView>
   );

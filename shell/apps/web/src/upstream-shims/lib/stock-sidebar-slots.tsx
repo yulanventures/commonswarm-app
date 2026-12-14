@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactElement, type ReactNode } from "react";
+import { Children, createContext, isValidElement, useContext, type ReactElement, type ReactNode } from "react";
 
 import type { NavThreadSidebarSlots as CommonSwarmSidebarSlots } from "../../shell/NavColumn.tsx";
 
@@ -20,6 +20,13 @@ export function CommonSwarmSidebarSlotsProvider({
 
 export function useCommonSwarmSidebarSlots(): CommonSwarmSidebarSlots | null {
   return useContext(CommonSwarmSidebarSlotsContext);
+}
+
+/** A directory placeholder and its live T3 row are the same conversation.
+ * Only the ordered placement keys affect layout, never selection or presence. */
+export function pendingThreadLayout(children: ReactNode) {
+  const rows = Children.toArray(children).filter(isValidElement);
+  return { rows, key: JSON.stringify(rows.map((row) => row.key)) };
 }
 
 /** Search is a sibling of the navigation tree. Both consume the same map. */

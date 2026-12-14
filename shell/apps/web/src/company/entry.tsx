@@ -11,7 +11,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { computeWaitingCount, workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
+import { computeWaitingCount, StaleContextError, workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
 import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
 import type { WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider, TooltipProvider } from "../kit/index.ts";
@@ -19,6 +19,7 @@ import { useWorkspaceSession } from "./session.ts";
 import { useCompanyPaletteGroups as usePaletteGroups } from "./palette.ts";
 import { useCompanyPaletteRegistration } from "./palette-source.ts";
 import { ownerThreadCandidates } from "../shell/agent-threads.ts";
+import { reconcileLocalThreadBindings } from "./local-thread-bindings.ts";
 import { AuthScreen, StageNotice, SystemNotice } from "../shell/AuthScreen.tsx";
 import { StageFeedSkeleton, WorkspaceSkeletonFrame } from "../shell/WorkspaceSkeleton.tsx";
 import { CompanyWorkspace, useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
@@ -28,6 +29,7 @@ import { WorkspaceOnboarding } from "./WorkspaceOnboarding.tsx";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
 import { detectDesktopOnboardingBridge, readScopedLocalHost } from "../agents/desktop-onboarding.ts";
 import { fetchOwnerHostDirectoryResult, parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
+import type { AgentThreadBindingDescriptor } from "../../../../packages/session-client/src/types.ts";
 import type { RelayE2eeV2ClientConfig } from "../../../../packages/session-client/src/relay-e2ee-v2.ts";
 import {
   normalizeStockRelayPairingResult,
@@ -595,7 +597,7 @@ export function useLocalSeatThreads(refreshVersion = 0): {
   const scopeKey = useCompanyContextScopeKey();
   const [scopedBindings, setScopedBindings] = useState<{
     readonly scopeKey: string;
-    readonly bindings: readonly Omit<LocalSeatThread, "label">[];
+    readonly bindings: readonly AgentThreadBindingDescriptor[];
   }>({ scopeKey: "", bindings: [] });
   useEffect(() => {
     if (!scopeKey || !loginId || !activeWorkspaceId) {
@@ -604,48 +606,42 @@ export function useLocalSeatThreads(refreshVersion = 0): {
     }
     const bridge = detectDesktopOnboardingBridge();
     const pinned = bridge && runtime.accounts.pinContext();
-    if (!bridge || !pinned?.workspaceId) {
+    if (!bridge || !pinned?.workspaceId ||
+        formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration) !== scopeKey) {
       setScopedBindings({ scopeKey, bindings: [] });
       return;
     }
     const workspaceId = pinned.workspaceId;
     const stop = new AbortController();
     let read = 0;
-    const refresh = async () => {
+    let retry: number | undefined;
+    const refresh = async (retryOnce = true) => {
+      window.clearTimeout(retry);
       const serial = ++read;
       try {
         await runtime.desktopAuth?.waitForPendingSync();
         if (stop.signal.aborted || !pinned.isCurrent(workspaceId)) return;
         const [device, cloud] = await Promise.all([
           readScopedLocalHost(bridge, runtime.desktopAuth, pinned, () => !stop.signal.aborted && serial === read),
-          runtime.connection.read<Record<string, unknown>>(pinned, { resource: "my_agent_thread_bindings" }, stop.signal),
+          runtime.connection.read<Record<string, unknown>>(pinned, { resource: "my_agent_thread_bindings" }, stop.signal)
+            .catch((error: unknown) => {
+              // A concurrent command invalidates in-flight reads even in the same view.
+              if (error instanceof StaleContextError && runtime.connection.getStatus() !== "auth_expired") return undefined;
+              throw error;
+            }),
         ]);
         if (stop.signal.aborted || serial !== read || !pinned.isCurrent(workspaceId)) return;
-        if (device?.state !== "running") {
-          setScopedBindings({ scopeKey, bindings: [] });
-          return;
-        }
-        setScopedBindings({
-          scopeKey,
-          bindings: Array.isArray(cloud.bindings)
-            ? cloud.bindings.flatMap((raw) => {
-                const binding = parseAgentThreadBindingRow(raw);
-                return binding?.engineThreadId && !binding.revokedAt && binding.ownerUserId === pinned.userId &&
-                  binding.deviceId === device.deviceId &&
-                  binding.deviceGeneration === device.deviceGeneration &&
-                  binding.primaryWorkspaceId === workspaceId
-                  ? [
-                      {
-                        deviceId: binding.deviceId,
-                        assignment: remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, binding.deviceGeneration),
-                        seatId: binding.principalId,
-                        threadId: binding.engineThreadId,
-                        ...(binding.channelWakeOnly === true ? { channelWakeOnly: true } : {}),
-                      },
-                    ]
-                  : [];
-              })
-            : [],
+        const incomplete = device === undefined || cloud === undefined;
+        if (incomplete && retryOnce) retry = window.setTimeout(() => void refresh(false), 350);
+        const rows = cloud === undefined ? undefined : Array.isArray(cloud.bindings)
+          ? cloud.bindings.map(parseAgentThreadBindingRow).filter((row) => row !== null) : [];
+        setScopedBindings((current) => {
+          const sameView = current.scopeKey === scopeKey;
+          if (!sameView && incomplete && retryOnce) return current;
+          return {
+            scopeKey,
+            bindings: reconcileLocalThreadBindings(sameView ? current.bindings : [], device, rows, pinned.userId, workspaceId),
+          };
         });
       } catch {
         if (!stop.signal.aborted && serial === read && pinned.isCurrent(workspaceId)) {
@@ -655,7 +651,7 @@ export function useLocalSeatThreads(refreshVersion = 0): {
     };
     void refresh();
     const unsubscribe = bridge.onLocalHostStatusChanged(() => void refresh());
-    return () => { stop.abort(); unsubscribe(); };
+    return () => { window.clearTimeout(retry); stop.abort(); unsubscribe(); };
   }, [runtime, loginId, activeWorkspaceId, scopeKey, refreshVersion]);
   const loaded = scopedBindings.scopeKey === scopeKey;
   const bindings = scopeKey && loaded ? scopedBindings.bindings : [];
@@ -664,9 +660,16 @@ export function useLocalSeatThreads(refreshVersion = 0): {
     const owners = ownerThreadCandidates(state.roster, state.activeAccount?.userId ?? null);
     const rosterById = new Map(state.roster.map((row) => [row.principalId.toLowerCase(), row.name]));
     return bindings.flatMap((binding) => {
-      const key = binding.seatId.toLowerCase();
+      const key = binding.principalId.toLowerCase();
       const label = owners.has(key) && rosterById.get(key);
-      return label ? [{ ...binding, label }] : [];
+      return label && binding.engineThreadId ? [{
+        label,
+        deviceId: binding.deviceId,
+        assignment: remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, binding.deviceGeneration),
+        seatId: binding.principalId,
+        threadId: binding.engineThreadId,
+        ...(binding.channelWakeOnly === true ? { channelWakeOnly: true } : {}),
+      }] : [];
     });
   }, [bindings, state.roster, state.activeAccount?.userId]);
   return { seats, loaded };

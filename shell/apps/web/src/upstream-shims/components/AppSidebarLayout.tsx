@@ -79,7 +79,7 @@ import {
   countHostsNeedingAttention,
   findConnectingRemoteStockCandidate,
   formatOwnerDirectoryScopeKey,
-  hostAwaitsIdentity,
+  isPairedRemoteStockBindingAdmitted,
   resolveDirectAgentRemoteNavigation,
 } from "../../company/host-directory-view.ts";
 import { ChannelHeaderActions, ChannelToolsProvider, useChannelTools } from "../../company/ChannelTools.tsx";
@@ -109,6 +109,7 @@ import {
 import {
   isStockSettingsRoutePath,
   isStockUsageRoutePath,
+  MAX_LOCAL_POOLED_SEATS,
   readLocalStockBindings,
   readLocalStockEnvironments,
   readStockRegistration,
@@ -225,11 +226,11 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const [scopedStage, setScopedStage] = useState<{
     readonly scopeKey: string;
     readonly stage: StockSeatStage<LocalSeatThread>;
-    readonly failedSeatId: string | null;
+    readonly registrationFailed: boolean;
   }>(() => ({
     scopeKey: contextScopeKey,
     stage: EMPTY_STOCK_SEAT_STAGE,
-    failedSeatId: null,
+    registrationFailed: false,
   }));
   const stageStateRef = useRef<{
     readonly scopeKey: string;
@@ -244,11 +245,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     contextScopeKey && scopedStage.scopeKey === contextScopeKey
       ? scopedStage.stage
       : EMPTY_STOCK_SEAT_STAGE;
-  /** The local seat whose thread could not be opened on this computer. */
-  const failedSeatId: string | null =
-    contextScopeKey && scopedStage.scopeKey === contextScopeKey
-      ? scopedStage.failedSeatId
-      : null;
+  // A channel identity may have a different, working thread on another computer.
+  const failedSeat = scopedStage.registrationFailed ? stage.live : null;
   const liveRegistration =
     contextScopeKey &&
     stockRegistration &&
@@ -453,7 +451,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     const read = async () => {
       const current = ++revision;
       const status = await readScopedLocalHost(desktopBridge, runtime.desktopAuth, pinned, () => active && current === revision);
-      if (active && current === revision && pinned.isCurrent(workspaceId)) {
+      if (status !== undefined && active && current === revision && pinned.isCurrent(workspaceId)) {
         setLocalHostState({ scopeKey: contextScopeKey, status });
       }
     };
@@ -502,18 +500,14 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       setScopedStage((current) => ({
         scopeKey,
         stage: step.stage,
-        failedSeatId:
-          scopeChanged || step.release || step.register
-            ? null
-            : current.scopeKey === scopeKey
-              ? current.failedSeatId
-              : null,
+        registrationFailed: !scopeChanged && !step.release && !step.register &&
+          current.scopeKey === scopeKey && current.registrationFailed,
       }));
     } else if (step.release || step.register) {
       setScopedStage((current) =>
-        current.scopeKey === scopeKey && current.failedSeatId === null
+        current.scopeKey === scopeKey && !current.registrationFailed
           ? current
-          : { scopeKey, stage: step.stage, failedSeatId: null },
+          : { scopeKey, stage: step.stage, registrationFailed: false },
       );
     }
     if (step.release) selectionSeqRef.current += 1;
@@ -534,7 +528,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         if (!ok) requestedSeat.current = null;
         setScopedStage((current) =>
           current.scopeKey === requestScopeKey && sameStockSeat(current.stage.live, seat)
-            ? { ...current, failedSeatId: ok ? null : seat.seatId }
+            ? { ...current, registrationFailed: !ok }
             : current,
         );
       });
@@ -560,6 +554,10 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     () => pooledBaseSeats.filter((seat) => !seat.channelWakeOnly),
     [pooledBaseSeats],
   );
+  // Only an out-of-pool selection displaces the last slot. An ordinary
+  // click must not retry every unavailable thread in the workspace.
+  const reserveForegroundSlot = Boolean(stage.live && backgroundPoolSeats.length >= MAX_LOCAL_POOLED_SEATS &&
+    !backgroundPoolSeats.slice(0, MAX_LOCAL_POOLED_SEATS).some((seat) => sameStockSeat(seat, stage.live)));
   const [settledPool, setSettledPool] = useState<{
     readonly scopeKey: string;
     readonly seats: readonly LocalSeatThread[];
@@ -577,7 +575,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     };
     void syncLocalStockSeats(backgroundPoolSeats, contextScopeKey).then(settled, settled);
     return () => { current = false; };
-  }, [backgroundPoolSeats, contextScopeKey, stage.live]);
+  }, [backgroundPoolSeats, contextScopeKey, reserveForegroundSlot]);
   // T3 navigates first for an already mounted thread. A foreground flag update
   // must not re-open the old route while leaving it for a channel or another agent.
   const routedSeat = pooledLocalMatch?.seat;
@@ -1201,6 +1199,10 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       const thread = placement ?? agentThreads.byPrincipalId.get(key);
       if (!thread) return null;
       const directoryEntry = agentThreadBinding(hostDirectory, key, thread);
+      const local = localSeatFor(thread);
+      const localFailure = Boolean(failedSeat && local && sameStockSeat(failedSeat, local) &&
+        failedSeat.deviceId === local.deviceId && failedSeat.assignment === local.assignment &&
+        (!directoryEntry || agentAssignment(directoryEntry) === local.assignment));
       if (directoryEntry) {
         const { host } = directoryEntry;
         if (host.isLocalMac) {
@@ -1210,6 +1212,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
             isLocalMac: true,
             paired: true,
             online: host.online,
+            threadUnavailable: host.online && localFailure,
             presenceKind: host.online ? ("online" as const) : ("offline" as const),
             presenceLabel: host.online ? "Online" : "Offline",
           };
@@ -1223,7 +1226,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
             online: host.online,
             presenceKind: host.presenceKind,
             presenceLabel: host.presenceLabel,
-            awaitsIdentity: hostAwaitsIdentity(host),
+            awaitsIdentity: host.presenceKind === "identity_pending",
           };
         }
         const { binding } = directoryEntry;
@@ -1254,14 +1257,16 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           };
         }
         if (remoteEntry?.presence === "offline") {
+          const computerOnline = agentThreads.remotePresenceByHost.get(host.deviceId) === "connected";
           return {
             deviceId: host.deviceId,
             label: host.label,
             isLocalMac: false,
             paired: true,
-            online: false,
-            presenceKind: "offline" as const,
-            presenceLabel: "Offline",
+            online: computerOnline,
+            presenceKind: computerOnline ? ("online" as const) : ("offline" as const),
+            presenceLabel: computerOnline ? "Online" : "Offline",
+            threadUnavailable: computerOnline,
           };
         }
         return {
@@ -1274,9 +1279,10 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           presenceLabel: host.online ? "Online" : "Offline",
         };
       }
-      if (localSeatFor(thread)) {
+      if (local) {
         return {
           deviceId: "local",
+          threadUnavailable: localFailure,
           label: "This Mac",
           isLocalMac: true,
           paired: true,
@@ -1287,7 +1293,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       }
       return null;
     },
-    [hostDirectory, agentThreads, localSeatFor, remote],
+    [hostDirectory, agentThreads, failedSeat, localSeatFor, remote],
   );
 
   const liveThreadFor = useCallback((principalId: string) => {
@@ -1304,7 +1310,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const agentStatusFor = useCallback(
     (principalId: string): AgentStatusIndicator | null => {
       const resolved = resolveHostPresenceForPrincipal(principalId);
-      if (pendingAgent?.thread.principalId === principalId && !pendingAgent.showConnection) {
+      if (resolved && pendingAgent?.thread.principalId === principalId && !pendingAgent.showConnection) {
         return agentThreadStatusIndicator("connecting", resolved?.label);
       }
       // A host that cannot be reached comes first: nothing else about the agent can be true.
@@ -1320,8 +1326,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           needsPerson: !("awaitsIdentity" in resolved && resolved.awaitsIdentity),
         });
       }
-      if (failedSeatId !== null && failedSeatId.toLowerCase() === principalId.toLowerCase()) {
-        return agentThreadUnavailableIndicator(resolved?.label);
+      if (resolved?.threadUnavailable) {
+        return agentThreadUnavailableIndicator(resolved.label);
       }
       // Then what its thread is doing, as the engine says it, wherever that thread is live.
       const live = liveThreadFor(principalId);
@@ -1337,7 +1343,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         : null;
       return agentStatusIndicator(liveOverview, principalId, Date.now(), {}, undefined, null, undefined, hostBinding);
     },
-    [failedSeatId, liveOverview, liveThreadFor, pendingAgent, resolveHostPresenceForPrincipal],
+    [liveOverview, liveThreadFor, pendingAgent, resolveHostPresenceForPrincipal],
   );
 
   const handleOpenDirectAgent = useCallback(
@@ -1373,7 +1379,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         return;
       }
       const kind = placement.host.presenceKind;
-      if (decision.kind === "hosts_settings" && kind !== "sign_in_required" && kind !== "host_update_required") {
+      if (decision.kind === "hosts_settings" && kind !== "sign_in_required") {
         if (!retry) openHostsSettings();
         setPendingAgent(null);
         return;
@@ -1452,12 +1458,13 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     const computer = agentThreadBinding(hostDirectory, id, thread)?.host;
     const canOpen = (seat && !seat.channelWakeOnly) || computer?.isLocalMac ||
       computer?.presenceKind === "sign_in_required" || computer?.presenceKind === "offline" ||
-      computer?.presenceKind === "host_update_required" ||
+      computer?.presenceKind === "identity_pending" ||
+      resolveHostPresenceForPrincipal(id, thread)?.threadUnavailable ||
       resolveDirectAgentRemoteNavigation(selection).kind === "stock" || findConnectingRemoteStockCandidate(selection);
     const openThread = canOpen && !liveThreadFor(id)?.thread.archivedAt ? () => handleOpenDirectAgent(thread) : null;
     return { tone, host, openThread };
   }, [agentStatusFor, agentThreads, contextScopeKey, hostDirectory, liveThreadFor, localSeatFor, remote,
-    handleOpenDirectAgent]);
+    handleOpenDirectAgent, resolveHostPresenceForPrincipal]);
 
   const openNewAgentDialog = useCallback(() => {
     if (desktopBridge) {
@@ -1530,10 +1537,11 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const ownerDirectoryValue = useMemo(
     () => ({
       snapshot: hostDirectory,
+      remotePresenceByHost: agentThreads.remotePresenceByHost,
       refresh: refreshOwnerDirectory,
       pending: directoryPending,
     }),
-    [hostDirectory, refreshOwnerDirectory, directoryPending],
+    [hostDirectory, agentThreads.remotePresenceByHost, refreshOwnerDirectory, directoryPending],
   );
 
   const shellDialogActions = useMemo<CompanyShellDialogActions>(
@@ -1586,6 +1594,24 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     ? agentThreadBinding(hostDirectory, pendingPlacement.principalId, pendingPlacement) : null;
   const connectionAgent = connection && agentAssignment(connection) === pendingAgent?.assignment
     ? rosterByPrincipalId.get(connection.binding.principalId.toLowerCase()) : null;
+  const computerConnected = Boolean(connection &&
+    agentThreads.remotePresenceByHost.get(connection.host.deviceId) === "connected");
+  // A directory refresh can leave the same failed registration offline until
+  // the next heartbeat. A deliberate retry can reopen just this exact relay.
+  const retryEntry = computerConnected && connectionAgent && pendingPlacement
+    ? remote.find((entry) => entry.presence === "offline" && entry.id === pendingPlacement.remoteId &&
+        entry.hostId === pendingPlacement.hostId && entry.threadId === pendingPlacement.threadId &&
+        entry.seatId.toLowerCase() === pendingPlacement.principalId.toLowerCase() &&
+        isPairedRemoteStockBindingAdmitted({ scopeKey: contextScopeKey, hostDirectory, entry }))
+    : null;
+  const retryThread = retryEntry ? async () => {
+    if (contextScopeKeyRef.current !== contextScopeKey || hostDirectoryRef.current !== hostDirectory ||
+        !remoteStockEnvironments().includes(retryEntry)) {
+      refreshOwnerDirectory();
+      return;
+    }
+    await openRemoteStock(retryEntry).registration;
+  } : undefined;
   const pendingThreads = threadsAwaitingShell(agentThreads, (environmentId, threadId) =>
     liveThreadByKey.has(`${environmentId}\n${threadId}`),
   ).map((thread) => {
@@ -1597,7 +1623,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     const active = activeNativeDirectAgent?.principalId === thread.principalId && routeThread === thread.threadId &&
       (thread.remoteId ? routeEnvironment === thread.remoteId : matchingLocalThread);
     const label = presence === "sign_in_required" ? computer?.online ? null : "Offline" :
-      failedSeatId === thread.principalId ? "Unavailable" :
+      computer?.threadUnavailable ? "Unavailable" :
       waiting || presence === "connecting" ? "Connecting" : presence === "online" ? null : computer?.presenceLabel;
     return (
       <li key={threadPlacementKey(thread)} className="list-none">
@@ -1847,6 +1873,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           <LazyAgentConnectionDialog
             key={pendingAgent.assignment}
             target={{ name: connectionAgent.name, host: connection.host, localStatus: localHostStatus,
+              computerConnected, ...(retryThread ? { retryThread } : {}),
               bridge: desktopBridge, selection: remoteThreadSelection(pendingAgent.thread) }}
             onRefresh={refreshOwnerDirectory}
             refreshing={directoryPending}
