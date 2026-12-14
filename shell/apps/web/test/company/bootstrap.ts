@@ -444,11 +444,98 @@ export async function bootstrapWebShell() {
   let failRefresh = false;
   let throwRefresh = false;
   let localSync: Promise<void> | undefined;
+  let needsVerification = cold === "verify" || cold === "verify-offline" || cold === "stopped";
+  const verifyAccount = async (request: { purpose: string; provider: string }) => {
+    menuCalls.push(["verify", request.purpose, request.provider]);
+    await new Promise<void>((resolve, reject) => Object.assign(window, {
+      finishVerification(outcome: "ok" | "wrong" | "reassigned") {
+        if (outcome === "wrong") {
+          reject(Object.assign(new Error("wrong account"), { code: "identity_mismatch" }));
+          return;
+        }
+        if (outcome === "reassigned") directoryFixture = {
+          ...directoryFixture!, bindings: directoryFixture!.bindings.map((row) => ({ ...row, binding_epoch: 2 })),
+        };
+        needsVerification = false;
+        resolve();
+      },
+    }));
+    return { callbackMode: "loopback" };
+  };
+  if (needsVerification) {
+    setFixtureHostDirectory("mixed");
+    const initial = directoryFixture!;
+    const localMini = cold === "stopped";
+    const local = initial.devices[localMini ? 0 : 1]!;
+    const host = {
+      state: localMini ? "stopped" : "running", ownedByThisAccount: true, hostProfile: "embedded",
+      deviceId: local.device_id, deviceGeneration: 1, pairingMode: "account_auto", pairingModeExplicit: true,
+    };
+    const events = new Set<() => void>();
+    const unused = async () => ({ ok: false });
+    let stale = localMini;
+    localSync = localMini ? new Promise<void>((releaseBindings) => Object.assign(window, { releaseBindings })) : Promise.resolve();
+    Object.assign(window, {
+      commonswarmDesktop: {
+        async getLocalHostStatus() {
+          menuCalls.push(["read-host"]);
+          if (stale) {
+            stale = false;
+            return { ok: false, error: { code: "stale_context" } };
+          }
+          const running = host.state === "running";
+          return { ok: true, data: {
+            mode: "embedded", state: running ? "running" : "error", engineBundled: true,
+            hosting: { ...host }, deviceId: running ? local.device_id : null, deviceGeneration: running ? 1 : null,
+            ownerUserId: local.owner_user_id, errorCode: running ? null : "embedded_bridge_start_failed",
+          } };
+        },
+        onLocalHostStatusChanged(fn: () => void) { events.add(fn); return () => events.delete(fn); },
+        detectLocalProviders: unused, setupLocalHost: unused, pairLocalHost: unused, launchNativeAgent: unused,
+        async resumeHostingOnThisMac() {
+          menuCalls.push(["resume"]);
+          host.state = "running";
+          for (const notify of events) notify();
+          return { ok: true, data: { ...host } };
+        },
+      },
+      commonswarmStock: {
+        onEvent: () => () => {},
+        http: unused, open: unused, close: unused, release: unused, cancel: unused, send: unused,
+        async register({ threadId }: { threadId: string }) {
+          return threadId === "thr-mac-mini-builder"
+            ? { ok: true, data: { reference: "live", environmentId: "env-builder" } } : { ok: false };
+        },
+      },
+    });
+    directoryFixture = {
+      ...initial,
+      devices: [
+        { ...initial.devices[0], ...(cold === "verify-offline" ? { last_seen_at: null } : {}) },
+        initial.devices[1]!,
+        { ...initial.devices[1], device_id: "33333333-3333-4333-8333-333333333333", label: "Old laptop", last_seen_at: null },
+      ],
+    };
+    const gate = Promise.withResolvers<void>();
+    StockRelayConnection.prototype.connect = async function () {
+      Object.assign(window, { connectBuilder: gate.resolve });
+      const { bindingId, bindingEpoch, deviceGeneration } = this["options"].target;
+      await gate.promise;
+      return { reference: "fixture", environmentId: `stock-${bindingId}-${bindingEpoch}-${deviceGeneration}` };
+    };
+  }
   if (cold === "signed-out") patch({ activeAccount: null, accounts: [] });
-  if (cold === "remote" || cold === "held" || cold === "unbound" || cold === "stale") {
+  let returned: string | undefined;
+  if (cold === "remote" || cold === "held" || cold === "unbound" || cold === "stale" ||
+      cold === "verified" || cold === "verified-stale") {
     setFixtureHostDirectory("mixed");
     const initial = directoryFixture!;
     const builder = initial.bindings[0]!;
+    if (cold === "verified" || cold === "verified-stale") {
+      const epoch = cold === "verified-stale" ? 2 : 1;
+      returned = JSON.stringify([builder.principal_id, builder.device_id, builder.engine_thread_id,
+        `stock-${builder.binding_id}-${epoch}-1`]);
+    }
     const scout = initial.bindings[2]!;
     const all = state.roster;
     const setBuilderActive = (active: boolean) => flushSync(() => patch({
@@ -513,6 +600,8 @@ export async function bootstrapWebShell() {
   }
   const resolveFixturePairing = async (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => {
     relayPairingChecks.push(host.deviceId);
+    if (host.label === "Old laptop") return { kind: "host_update_required" as const };
+    if (needsVerification) return { kind: "sign_in_required" as const };
     if (directoryFixture?.pendingDeviceIds?.has(host.deviceId)) {
       return { kind: "pending" as const };
     }
@@ -539,7 +628,12 @@ export async function bootstrapWebShell() {
   const result = {
     status: "ready" as const,
     runtime: {
-      ...(localSync ? { desktopAuth: { waitForPendingSync: () => localSync } } : {}),
+      ...(localSync ? { desktopAuth: { waitForPendingSync: () => localSync, beginOAuthSignIn: verifyAccount } } : {}),
+      takeVerifiedSelection() {
+        const selection = returned;
+        returned = undefined;
+        return selection;
+      },
       invitations: empty ? captureInvitations("none") : undefined,
       config: { apiUrl: "https://company.test", anonKey: "fixture-anon", mcpOrigin: "https://mcp.company.test" },
       accounts: {

@@ -20,6 +20,10 @@ export interface AgentThread {
 export const threadPlacementKey = (thread: AgentThread): string =>
   JSON.stringify([thread.hostId, thread.threadId]);
 
+/** A tab may resume a click after OAuth only by matching all fields of the still-authorized placement. */
+export const remoteThreadSelection = (thread: AgentThread): string =>
+  JSON.stringify([thread.principalId, thread.hostId, thread.threadId, thread.remoteId]);
+
 export interface SidebarThreadDirectory {
   /** Distinct threads, even when a single channel identity has several placements. */
   readonly placements: ReadonlyMap<string, AgentThread>;

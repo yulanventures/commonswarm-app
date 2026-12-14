@@ -9,6 +9,7 @@ import type { WebShellRuntime } from "../bootstrap.ts";
 import { formatOwnerDirectoryScopeKey } from "./host-directory-view.ts";
 
 export interface CompanyRuntime extends Pick<WebShellRuntime,
+  "takeVerifiedSelection" |
   "accounts" | "connection" | "controlKeyStore" | "desktopAuth" | "signOutAccount" | "config" | "stockRelayPairing" | "stockPairing" | "sessionWebSocketFactory" | "listPendingControlKeyRevocations" | "retryPendingControlKeyRevocations"> {
   readonly controller: WorkspaceController;
   readonly drafts: ComposerDraftStore;

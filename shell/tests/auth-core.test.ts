@@ -525,6 +525,74 @@ test("Milestone A0 security review regressions: empty callback allowlist fails c
   );
 });
 
+test("verifying an existing client survives a Web redirect and cannot promote another account or stale session", async () => {
+  const storage = createMemoryKeyValueStorage();
+  const locks = createInProcessLockPort();
+  const attemptStorage = createMemoryKeyValueStorage();
+  const discarded: string[] = [];
+  const user = { id: randomUUID(), email: "owner@example.test", displayName: "Owner" };
+  const other = { id: randomUUID(), email: "other@example.test", displayName: "Other" };
+  let now = Date.now();
+  const token = (code: string) => ({
+    user: code === "other" ? other : user,
+    accessToken: code,
+    refreshToken: "refresh-" + code,
+    expiresAt: Math.floor(now / 1000) + 3600,
+  });
+  const manager = () => new ShellAccountManager({
+    config: { apiUrl: API_URL, anonKey: ANON_JWT }, storage, locks, attemptStorage,
+    now: () => now, registeredCallbackUrls: [CALLBACK_URL],
+    goTrue: {
+      buildPkceAuthorizeUrl: () => API_URL,
+      exchangePkceCode: async ({ code }) => token(code),
+      verifyUser: async (accessToken) => token(accessToken).user,
+      refreshSession: async () => { throw new Error("unexpected refresh"); },
+      signOutLocal: async (accessToken) => { discarded.push(accessToken); return { revoked: true }; },
+    },
+  });
+  const verify = (accounts: ShellAccountManager, code: string) => {
+    const { attempt } = accounts.beginOAuthSignIn({
+      provider: "google", purpose: "verify-account", callbackUrl: CALLBACK_URL,
+      verificationSelection: "the-selected-thread",
+    });
+    return { rawCallbackUrl: `${CALLBACK_URL}?state=${attempt.state}&code=${code}` };
+  };
+  const first = manager();
+  assert.throws(() => verify(first, "no-login"), { code: "not_signed_in" });
+  const login = await first.commitSignedInSession(token("initial"));
+  first.setActiveWorkspace("work");
+  const redirected = verify(first, "verified");
+  const current = manager();
+  const result = await current.completeOAuthCallback(redirected);
+  assert.equal(result.verifiedExistingLogin?.selection, "the-selected-thread");
+  assert.equal(result.verifiedExistingLogin?.workspaceId, "work");
+  assert.equal(current.getActiveAccount()?.loginId, login.loginId);
+  assert.equal(await current.getValidAccessToken(current.pinContext()!), "verified");
+  assert.equal(await first.getValidAccessToken(first.pinContext()!), "verified");
+  await assert.rejects(current.completeOAuthCallback(redirected), { code: "no_outstanding_attempt" });
+  current.setActiveWorkspace("work");
+  await assert.rejects(current.completeOAuthCallback(verify(current, "other")), { code: "identity_mismatch" });
+  const stale = verify(current, "old-view");
+  current.setActiveWorkspace("switched");
+  current.setActiveWorkspace("work");
+  await assert.rejects(current.completeOAuthCallback(stale), { code: "stale_context" });
+
+  // The slot lock also fences late callbacks after an exchange is already in flight.
+  const superseded = current.completeOAuthCallback(verify(current, "superseded"));
+  const expired = verify(current, "expired");
+  await assert.rejects(superseded, { code: "stale_context" });
+  now += SIGN_IN_ATTEMPT_TTL_MS;
+  await assert.rejects(current.completeOAuthCallback(expired), { code: "attempt_expired" });
+  assert.deepEqual(discarded, ["other", "old-view", "superseded"]);
+  assert.equal(current.getAccounts().length, 1);
+  assert.equal(await current.getValidAccessToken(current.pinContext()!), "verified");
+  const afterSignOut = verify(current, "signed-out");
+  await first.signOut(login.loginId);
+  await assert.rejects(manager().completeOAuthCallback(afterSignOut), { code: "stale_context" });
+  assert.equal(current.getAccounts().length, 0);
+  assert.ok(discarded.includes("signed-out"));
+});
+
 test("Phase C staging regression: DirectGoTrueAuth preserves globalThis.fetch receiver (no Window Illegal invocation) and omits apikey on GoTrue CORS endpoints", async (t) => {
   const originalFetch = globalThis.fetch;
   const seenHeaders: Array<{ path: string; hasApikey: boolean; hasAuth: boolean }> = [];

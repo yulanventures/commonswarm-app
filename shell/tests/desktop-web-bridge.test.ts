@@ -176,6 +176,7 @@ test("detectDesktopShellBridge requires full preload auth + transport contract",
 test("DesktopAccountManagerAdapter + createSyncedDesktopTransport complete external-browser PKCE OAuth, sync workspace switches, and refuse renderer token access", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "cs-desktop-web-bridge-"));
   const opened: string[] = [];
+  let onOpen: ((url: URL) => void) | undefined;
   const mainFrame = { url: `${DESKTOP_APP_ORIGIN}/index.html` };
   const transport = new FakeCloudTransport();
   const stateListeners = new Set<(_ev: unknown, data: unknown) => void>();
@@ -187,6 +188,7 @@ test("DesktopAccountManagerAdapter + createSyncedDesktopTransport complete exter
     getMainFrame: () => mainFrame,
     openExternal: (url) => {
       opened.push(url);
+      onOpen?.(new URL(url));
     },
     goTrue: new FakeGoTrue(),
     transport,
@@ -294,6 +296,45 @@ test("DesktopAccountManagerAdapter + createSyncedDesktopTransport complete exter
     const lockOwned = await desktopAccounts.withOwnedLoginLock(aliceLoginId, (owned) => owned);
     assert.equal(lockOwned, true);
     const genBeforeSignOutAll = desktopAccounts.getAllSignOutGeneration();
+
+    // A restored login needs fresh primary auth to enroll a client. A second interactive
+    // sign-in must refresh that slot without clearing the workspace, drafts or keys.
+    const pinned = host.accounts.pinContext()!;
+    const priorAccess = await host.accounts.getValidAccessToken(pinned);
+    const verify = async (code: string) => {
+      const launched = Promise.withResolvers<URL>();
+      onOpen = launched.resolve;
+      const verifying = desktopAuth.beginOAuthSignIn({ provider: "github", purpose: "verify-account" });
+      const auth = await Promise.race([launched.promise, verifying.then(() => { throw new Error("returned before callback"); })]);
+      const callback = new URL(auth.searchParams.get("redirect_to")!);
+      callback.searchParams.set("state", auth.searchParams.get("state")!);
+      callback.searchParams.set("code", code);
+      const result = await Promise.allSettled([verifying, fetch(callback)]);
+      assert.equal(result[1].status, "fulfilled");
+      if (result[0].status === "rejected") throw result[0].reason;
+      return result[0].value;
+    };
+    await assert.rejects(verify("bob-wrong"), { code: "identity_mismatch" });
+    assert.equal(await host.accounts.getValidAccessToken(pinned), priorAccess);
+    assert.deepEqual(await verify("alice-fresh"), { callbackMode: "loopback" });
+    assert.notEqual(await host.accounts.getValidAccessToken(pinned), priorAccess);
+    assert.equal(pinned.isCurrent(pinned.workspaceId), true);
+    assert.equal(desktopAccounts.getActiveAccount()!.loginId, aliceLoginId);
+    assert.equal(desktopAccounts.getActiveWorkspaceId(), pinned.workspaceId);
+    assert.equal(desktopAccounts.getAccounts().length, 1);
+    assert.deepEqual(erasedEvents, []);
+    const openedBefore = opened.length;
+    for (const payload of [
+      { provider: "github", purpose: "verify-account" },
+      { provider: "github", purpose: "verify-account", context: {
+        loginId: aliceLoginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration - 1,
+      } },
+      { provider: "github", purpose: "add-account", context: {} },
+    ]) {
+      const refused = await host.handleIpc(DESKTOP_IPC_CHANNELS.AUTH_BEGIN_OAUTH, { senderFrame: mainFrame }, payload);
+      assert.equal(refused.ok, false);
+    }
+    assert.equal(opened.length, openedBefore);
 
     // Sign out clears both main-process and renderer adapter state and fires locked erasure hooks.
     await controlKeyLifecycle.signOutAllAccounts();

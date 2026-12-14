@@ -44,7 +44,7 @@ export function presenceLabelForOwnerHostKind(kind: OwnerHostPresenceKind): stri
     case "identity_changed":
       return "Identity changed";
     case "sign_in_required":
-      return "Sign in again";
+      return "Verification needed";
     case "device_limit":
       return "Device limit";
     case "key_revoked":
@@ -233,7 +233,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
   }> = [];
 
   for (const device of activeDevices) {
-    const isLocalMac = Boolean(input.localDeviceId && device.deviceId === input.localDeviceId);
+    const isLocalMac = device.deviceId.toLowerCase() === input.localDeviceId?.toLowerCase();
     const rawConfig = isLocalMac ? undefined : input.pairedConfigsByDeviceId.get(device.deviceId);
     const validConfig = !isLocalMac && isMatchingRelayConfig(device, input.workspaceId, rawConfig) ? rawConfig : null;
     const paired = isLocalMac || validConfig !== null;
@@ -467,6 +467,15 @@ export function agentThreadBinding(
     (host.isLocalMac ? !placement.remoteId :
       placement.remoteId === remoteStockEnvironmentId(row.bindingId, row.bindingEpoch, host.deviceGeneration)));
   return binding && { host, binding };
+}
+
+/** Retain the same assignment while a computer starts or a browser verifies the account.
+ * Local placements also have an epoch, even though they have no remote environment ID. */
+export function agentAssignment(entry: OwnerHostBindingEntry | undefined): string | null {
+  if (!entry || entry.binding.revokedAt || entry.binding.channelWakeOnly ||
+      !entry.binding.engineThreadId || entry.binding.deviceGeneration !== entry.host.deviceGeneration ||
+      entry.binding.deviceId !== entry.host.deviceId) return null;
+  return remoteStockEnvironmentId(entry.binding.bindingId, entry.binding.bindingEpoch, entry.host.deviceGeneration);
 }
 
 /**

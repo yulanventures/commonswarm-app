@@ -28,6 +28,7 @@ export interface CompanyShellDialogActions {
 export interface OwnerHostDirectoryContextValue {
   readonly snapshot: OwnerHostDirectorySnapshot;
   readonly refresh: () => void;
+  readonly pending?: boolean;
 }
 
 const OwnerHostDirectoryContext = createContext<OwnerHostDirectoryContextValue | null>(null);

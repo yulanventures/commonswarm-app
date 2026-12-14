@@ -176,6 +176,7 @@ export interface DesktopShellBridge extends Partial<Omit<DesktopLocalOwnerBridge
   beginOAuthSignIn(input: {
     provider: ShellAuthProvider;
     purpose: ShellSignInPurpose;
+    context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopIpcResult<{ started: boolean; callbackMode: string }>>;
   completeManualOAuthCallback(input: {
     callbackUrl: string;
@@ -670,11 +671,13 @@ export class DesktopAccountManagerAdapter implements DraftOwnershipCoordinator {
         readonly provider: ShellAuthProvider;
         readonly purpose: ShellSignInPurpose;
       }): Promise<{ readonly callbackMode: string }> => {
+        const context = input.purpose === "verify-account" ? this.currentClaim() : null;
         await this.waitForPendingSync();
         const res = unwrapIpc(
           await this.bridge.beginOAuthSignIn({
             provider: input.provider,
             purpose: input.purpose,
+            ...(context ? { context } : {}),
           }),
           "Could not start external browser sign-in.",
         );

@@ -268,12 +268,16 @@ export function assertPinnedContextCurrent(
 export function parseBeginOAuthPayload(raw: unknown): {
   provider: ShellAuthProvider;
   purpose: ShellSignInPurpose;
+  context?: DesktopAuthoritativeClaim;
 } {
-  const obj = assertStrictPayloadObject(raw, new Set(["provider", "purpose"]), "beginOAuth");
+  const obj = assertStrictPayloadObject(raw, new Set(["provider", "purpose", "context"]), "beginOAuth");
   if (obj.provider !== "github" && obj.provider !== "google") {
     throw new DesktopIpcSecurityError("invalid_payload", "provider must be github or google.");
   }
-  if (obj.purpose !== "signed-out" && obj.purpose !== "add-account" && obj.purpose !== "invite") {
+  if (obj.purpose === "verify-account") {
+    return { provider: obj.provider, purpose: obj.purpose, context: parseAuthoritativeClaim(obj.context) };
+  }
+  if ("context" in obj || (obj.purpose !== "signed-out" && obj.purpose !== "add-account" && obj.purpose !== "invite")) {
     throw new DesktopIpcSecurityError("invalid_payload", "purpose must be signed-out, add-account, or invite.");
   }
   return { provider: obj.provider, purpose: obj.purpose };

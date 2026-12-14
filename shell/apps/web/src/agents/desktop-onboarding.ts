@@ -19,7 +19,7 @@ import type {
   McpToolGrantMode,
 } from "../../../../packages/upstream-orchestration/src/index.ts";
 import type { DesktopDebugLogSnapshot } from "../../../../packages/contracts/src/index.ts";
-import type { DesktopAuthoritativeClaim, DesktopLocalHostingStatus } from "../desktop-bridge.ts";
+import type { DesktopAuthController, DesktopAuthoritativeClaim, DesktopLocalHostingStatus } from "../desktop-bridge.ts";
 
 export interface SeatToolsRow extends SeatToggle {
   readonly wake: boolean | null;
@@ -388,6 +388,27 @@ export function detectDesktopOnboardingBridge(
     return null;
   }
   return candidate as DesktopOnboardingBridgeLike;
+}
+
+/** Workspace changes are optimistic in the renderer. Wait for main to catch up
+ * and retry a missed status once, always under the original account and view. */
+export async function readScopedLocalHost(
+  bridge: Pick<DesktopOnboardingBridgeLike, "getLocalHostStatus">,
+  auth: Pick<DesktopAuthController, "waitForPendingSync"> | undefined,
+  pinned: PinnedAccountContext,
+  active: () => boolean,
+): Promise<DesktopLocalHostStatusSnapshot | null> {
+  const { loginId, workspaceId, viewGeneration } = pinned;
+  const current = () => active() && pinned.isCurrent(workspaceId);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await auth?.waitForPendingSync();
+    if (!current()) return null;
+    const result = await bridge.getLocalHostStatus({ context: { loginId, workspaceId, viewGeneration } }).catch(() => null);
+    if (!current()) return null;
+    if (result?.ok) return result.data;
+    if (result && result.error?.code !== "stale_context") return null;
+  }
+  return null;
 }
 
 export function selectDefaultInstalledProvider(

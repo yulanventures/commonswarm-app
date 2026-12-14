@@ -505,7 +505,7 @@ export type OwnerHostRowActionKind =
   | "none"
   | "pair"
   | "pair_manual_warning"
-  | "accounts"
+  | "verify_client"
   | "control_keys";
 
 export interface OwnerHostRowView {
@@ -567,11 +567,11 @@ export function presentOwnerHostRow(
         // does that too, so "Update host" would be a guess.
         badgeLabel = HOST_IDENTITY_PENDING_LABEL;
         badgeTone = "idle";
-        note = "This host has not published its identity yet.";
+        note = "Waiting for CommonSwarm to finish connecting.";
       } else {
         badgeLabel = "Update host";
         badgeTone = "needs-you";
-        note = "Update this host to connect automatically.";
+        note = `Update CommonSwarm on ${host.label}.`;
       }
       break;
     case "identity_changed":
@@ -581,10 +581,11 @@ export function presentOwnerHostRow(
       note = "Host key changed. Verify this machine before pairing.";
       break;
     case "sign_in_required":
-      badgeLabel = "Sign in again";
-      badgeTone = "needs-you";
-      actionKind = "accounts";
-      note = "Sign in again to finish automatic connection.";
+      // Account verification belongs to the viewing client. A ticket heartbeat
+      // is evidence of recent contact, not proof of a working connection.
+      badgeLabel = host.online ? "Recently active" : "Offline";
+      actionKind = "verify_client";
+      if (!host.online) note = `Open CommonSwarm on ${host.label}.`;
       break;
     case "device_limit":
       badgeLabel = "Device limit";
@@ -595,8 +596,8 @@ export function presentOwnerHostRow(
     case "key_revoked":
       badgeLabel = "Key revoked";
       badgeTone = "needs-you";
-      actionKind = "accounts";
-      note = "This client key was revoked. Sign in again.";
+      actionKind = "control_keys";
+      note = "Access from this device was revoked.";
       break;
   }
 

@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { computeWaitingCount, workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
+import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
 import type { WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider, TooltipProvider } from "../kit/index.ts";
 import { useWorkspaceSession } from "./session.ts";
@@ -25,7 +26,7 @@ import { prepareCompanyLocationBoot, startCompanyBootstrap } from "./bootstrap-s
 import { CompanyChat } from "./CompanyChat.tsx";
 import { WorkspaceOnboarding } from "./WorkspaceOnboarding.tsx";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
-import { detectDesktopOnboardingBridge } from "../agents/desktop-onboarding.ts";
+import { detectDesktopOnboardingBridge, readScopedLocalHost } from "../agents/desktop-onboarding.ts";
 import { fetchOwnerHostDirectoryResult, parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
 import type { RelayE2eeV2ClientConfig } from "../../../../packages/session-client/src/relay-e2ee-v2.ts";
 import {
@@ -307,6 +308,7 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
 
 export type LocalSeatThread = {
   readonly deviceId?: string;
+  readonly assignment?: string;
   readonly seatId: string;
   readonly threadId: string;
   readonly label: string;
@@ -419,11 +421,7 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
             readOwnerDirectoryRpc: (resource, context, abort) =>
               runtime.connection.read<Record<string, unknown>>(context, { resource }, abort),
           }),
-          desktop
-            ?.getLocalHostStatus({
-              context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId!, viewGeneration: pinned.viewGeneration },
-            })
-            .catch(() => undefined),
+          desktop ? readScopedLocalHost(desktop, runtime.desktopAuth, pinned, () => !disposed && !signal.aborted) : null,
         ]);
         if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
           clear();
@@ -434,15 +432,21 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
           snapshot = EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
           return [];
         }
-        const localId = local?.ok ? local.data.deviceId : undefined;
-        const localRunning = Boolean(local?.ok && local.data.state === "running");
+        // An IPC refusal says nothing about which computer this is. Never infer a
+        // remote registration for every computer from a failed local lookup.
+        if (desktop && !local) return undefined;
+        const localId = (local?.hosting
+          ? local.hosting.ownedByThisAccount ? local.hosting.deviceId : null
+          : local?.deviceId)?.toLowerCase();
+        if (local?.hosting?.ownedByThisAccount && !localId) return undefined;
+        const localRunning = local?.state === "running" && (!local.hosting || local.hosting.state === "running");
         let pairedConfigsByDeviceId = new Map<string, RelayE2eeV2ClientConfig>();
         let pairingStatesByDeviceId = new Map<string, StockRelayPairingKind>();
         const trustSourcesByDeviceId = new Map<string, "account" | "sas">();
         let keyStatusKind: OwnerControlKeyStatusKind = null;
         if (useAutoPairing && stockPairing) {
-          const hasRemoteDevices = result.directory.devices.some((host) => host.deviceId !== localId);
-          if (!hasRemoteDevices) {
+          const remoteDevices = result.directory.devices.filter((host) => host.deviceId.toLowerCase() !== localId);
+          if (!remoteDevices.length) {
             // Enroll during the fresh sign-in window, even if the second computer
             // has not been installed yet. Local navigation needn't wait for it.
             void getAutoCoordinator()?.then((coordinator) => {
@@ -453,7 +457,7 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
           } else {
             const autoCoordinator = await getAutoCoordinator();
             if (autoCoordinator) {
-              const synced = await autoCoordinator.sync(result.directory.devices, pinned, {
+              const synced = await autoCoordinator.sync(remoteDevices, pinned, {
                 localDeviceId: localId ?? null,
                 signal,
               });
@@ -470,7 +474,7 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
         } else if (pairing) {
           const resolvedEntries = await Promise.all(
             result.directory.devices.map(async (host) => {
-              if (host.deviceId === localId) return null;
+              if (host.deviceId.toLowerCase() === localId) return null;
               const raw = await pairing(host, pinned).catch(() => null);
               return [host.deviceId, normalizeStockRelayPairingResult(raw)] as const;
             }),
@@ -550,6 +554,9 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
         return () => { wake.current = null; };
       },
     });
+    const unwatchLocal = desktop?.onLocalHostStatusChanged(() => {
+      if (!disposed && pinned.isCurrent(workspaceId)) wake.current?.();
+    });
     const unwatch = runtime.accounts.onChange(() => {
       if (!pinned.isCurrent(pinned.workspaceId)) {
         clear();
@@ -558,6 +565,7 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
     });
     return () => {
       disposed = true;
+      unwatchLocal?.();
       unwatch();
       stop();
     };
@@ -605,16 +613,14 @@ export function useLocalSeatThreads(refreshVersion = 0): {
     let read = 0;
     const refresh = async () => {
       const serial = ++read;
-      const context = { loginId: pinned.loginId, workspaceId, viewGeneration: pinned.viewGeneration };
       try {
         await runtime.desktopAuth?.waitForPendingSync();
         if (stop.signal.aborted || !pinned.isCurrent(workspaceId)) return;
-        const [local, cloud] = await Promise.all([
-          bridge.getLocalHostStatus({ context }),
+        const [device, cloud] = await Promise.all([
+          readScopedLocalHost(bridge, runtime.desktopAuth, pinned, () => !stop.signal.aborted && serial === read),
           runtime.connection.read<Record<string, unknown>>(pinned, { resource: "my_agent_thread_bindings" }, stop.signal),
         ]);
         if (stop.signal.aborted || serial !== read || !pinned.isCurrent(workspaceId)) return;
-        const device = local.ok ? local.data : null;
         if (device?.state !== "running") {
           setScopedBindings({ scopeKey, bindings: [] });
           return;
@@ -631,6 +637,7 @@ export function useLocalSeatThreads(refreshVersion = 0): {
                   ? [
                       {
                         deviceId: binding.deviceId,
+                        assignment: remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, binding.deviceGeneration),
                         seatId: binding.principalId,
                         threadId: binding.engineThreadId,
                         ...(binding.channelWakeOnly === true ? { channelWakeOnly: true } : {}),

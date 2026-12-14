@@ -74,6 +74,7 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   beginOAuthSignIn(input: {
     provider: ShellAuthProvider;
     purpose: ShellSignInPurpose;
+    context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopIpcResult<{ started: boolean; callbackMode: string }>>;
   completeManualOAuthCallback(input: {
     callbackUrl: string;

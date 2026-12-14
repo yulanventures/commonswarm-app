@@ -98,6 +98,8 @@ export interface WebShellRuntime {
   readonly lastView?: LastViewStore;
   readonly localExecution: LocalExecutionPort | null;
   readonly authCallbackError: string | null;
+  /** One shot after a successful Web redirect. The caller matches a current directory entry. */
+  readonly takeVerifiedSelection?: (loginId: string, workspaceId: string) => string | undefined;
   readonly h0LinkJoinEnabled: boolean;
   /** Present when running inside packaged Electron Desktop (`window.commonswarmDesktop`): OAuth runs in external browser via main process. */
   readonly desktopAuth?: DesktopAuthController;
@@ -391,6 +393,7 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   let accounts: ShellAccountManager;
   let authCallbackError: string | null = null;
+  let verified: { loginId: string; workspaceId: string | null; selection?: string } | undefined;
   let desktopAuth: DesktopAuthController | undefined;
 
   if (desktopAccounts) {
@@ -426,10 +429,11 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
     if (rawHref) {
       try {
-        await accounts.completeOAuthCallback({
+        const result = await accounts.completeOAuthCallback({
           rawCallbackUrl: rawHref,
           replaceUrl: () => {},
         });
+        verified = result.verifiedExistingLogin;
       } catch (err) {
         authCallbackError = err instanceof Error ? err.message : String(err);
       }
@@ -712,7 +716,8 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     if (!pinned) return;
     initialReads = controller.bootstrapInitialWorkspace({
       preferredWorkspaceId: pinned.workspaceId,
-      workspaceHint: lastView.getAccountView(pinned.loginId)?.lastWorkspaceId ?? null,
+      workspaceHint: (verified?.loginId === pinned.loginId ? verified.workspaceId : null) ??
+        lastView.getAccountView(pinned.loginId)?.lastWorkspaceId ?? null,
     });
     // With a workspace, directory sync enrolls even on the first computer. Onboarding has
     // no directory. Use the same account-scoped proof while the primary sign-in is fresh.
@@ -773,6 +778,11 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
       lastView,
       localExecution,
       authCallbackError,
+      takeVerifiedSelection(loginId, workspaceId) {
+        const completed = verified;
+        verified = undefined;
+        return completed?.loginId === loginId && completed.workspaceId === workspaceId ? completed.selection : undefined;
+      },
       h0LinkJoinEnabled,
       ...(desktopAuth ? { desktopAuth } : {}),
       invitations,

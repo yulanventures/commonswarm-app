@@ -144,6 +144,9 @@ test("generated stock router renders company pages and discards view state on wo
     refreshFixtureDirectory(): void;
     failRelay(): void;
     connectBuilder(): void;
+    finishVerification(outcome: "ok" | "wrong" | "reassigned"): void;
+    fixtureMenuCalls: string[][];
+    relayPairingChecks: string[];
     releaseBindings(): void;
     registering: boolean;
     releasePool(): void;
@@ -355,7 +358,8 @@ test("generated stock router renders company pages and discards view state on wo
   await t.test("cold Desktop thread waits for local bindings and the matching pool registration", async () => {
     const path = "/env-builder/thr-mac-mini-builder";
     await page.goto("https://company.test" + path + "?cold=local");
-    await page.locator('[data-pending-thread]', { hasText: "Builder" }).locator('[data-slot="sidebar-agent-host"]').waitFor();
+    await page.locator('[data-slot="nav-column"]').waitFor();
+    assert.equal(await page.locator('[data-pending-thread]').count(), 0, "desktop identity must settle before remote discovery");
     assert.equal(await replacements(), 0);
     await page.evaluate(() => (window as ColdWindow).releaseBindings());
     await page.waitForFunction(() => (window as ColdWindow).registering);
@@ -364,6 +368,121 @@ test("generated stock router renders company pages and discards view state on wo
     await activeBuilder.waitFor();
     assert.equal(new URL(page.url()).pathname, path);
     assert.equal(await replacements(), 0);
+  });
+
+  const connection = page.locator("[data-agent-connection]");
+  const builder = page.locator("[data-pending-thread]", { hasText: "Builder" });
+  await t.test("Web returns to the chosen agent only when the account directory still has that exact binding", async () => {
+    for (const cold of ["verified-stale", "verified"]) {
+      await page.goto("https://company.test/company/channels?cold=" + cold);
+      await page.locator('[data-slot="nav-column"]').waitFor();
+      await releaseDirectory();
+      await page.waitForFunction(() => typeof (window as ColdWindow).connectBuilder === "function");
+      await page.evaluate(() => (window as ColdWindow).connectBuilder());
+      if (cold === "verified") await activeBuilder.waitFor();
+      else await builder.locator('[data-host-presence="online"]').waitFor();
+      assert.equal(new URL(page.url()).pathname, cold === "verified" ? builderPath : "/company/channels");
+    }
+  });
+
+  await t.test("remote threads verify this Mac once, preserve the page, and open only the selected thread", async () => {
+    await page.goto("https://company.test/company/channels?cold=verify");
+    await builder.waitFor();
+    assert.equal(await page.getByText("Sign in again").count(), 0);
+    assert.equal(await builder.getByRole("img", { name: "Verify this Mac" }).count(), 1);
+    await builder.click();
+    await connection.waitFor();
+    assert.equal(new URL(page.url()).pathname, "/company/channels");
+    assert.match(await connection.innerText(), /Builder[\s\S]*Mac mini[\s\S]*Verify this Mac/);
+    assert.doesNotMatch(await connection.innerText(), /Sign out|Sign in again|Remove|Pair host/);
+    await shot("verify-this-mac");
+    assert.ok((await connection.boundingBox())!.width < 500);
+    const viewport = page.viewportSize()!;
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot("verify-narrow");
+      const google = connection.getByRole("button", { name: "Verify with Google" });
+      assert.ok((await google.boundingBox())!.height >= 44);
+      assert.ok(await connection.evaluate((dialog) => dialog.scrollWidth <= dialog.clientWidth));
+    } finally {
+      await page.setViewportSize(viewport);
+    }
+    await connection.getByRole("button", { name: "Verify with Google" }).click();
+    await connection.getByRole("status").waitFor();
+    await page.evaluate(() => (window as ColdWindow).finishVerification("wrong"));
+    await connection.getByRole("alert").filter({ hasText: "different account" }).waitFor();
+    await connection.getByRole("button", { name: "Verify with GitHub" }).click();
+    await page.evaluate(() => (window as ColdWindow).finishVerification("ok"));
+    await connectBuilder();
+    await connection.waitFor({ state: "hidden" });
+    assert.equal(new URL(page.url()).pathname, builderPath);
+    assert.deepEqual(await page.evaluate(() => (window as ColdWindow).fixtureMenuCalls.filter((row) => row[0] === "verify")), [
+      ["verify", "verify-account", "google"], ["verify", "verify-account", "github"],
+    ]);
+  });
+
+  await t.test("offline and verification are independent, and Settings has one action for all remote agents", async () => {
+    await page.goto("https://company.test/company/channels?cold=verify-offline");
+    await builder.getByText("Offline").waitFor();
+    await builder.click();
+    await connection.getByText(/Open CommonSwarm on Mac mini/).waitFor();
+    await connection.getByRole("button", { name: "Verify with Google" }).waitFor();
+    await shot("offline-and-verification");
+    await page.keyboard.press("Escape");
+    await connection.waitFor({ state: "hidden" });
+    await page.goto("https://company.test/settings/hosts?cold=verify-offline");
+    const prompt = page.getByRole("button", { name: "Verify this Mac", exact: true });
+    await prompt.waitFor();
+    assert.equal(await prompt.count(), 1);
+    const mini = page.locator('[data-slot="owner-host-row"]').filter({ hasText: "Mac mini" });
+    assert.match(await mini.innerText(), /Offline/);
+    assert.doesNotMatch(await mini.innerText(), /Sign in|Accounts|11111111|Remove/);
+    await page.getByText(/Older installations/).waitFor();
+    assert.equal(await page.getByText("Old laptop", { exact: true }).isVisible(), false);
+    await shot("computers");
+    await prompt.click();
+    await connection.getByRole("button", { name: "Verify with Google" }).waitFor();
+    await page.keyboard.press("Escape");
+    await connection.waitFor({ state: "hidden" });
+  });
+
+  await t.test("a superseded account or binding never inherits a pending agent click", async () => {
+    for (const changed of ["reassigned", "switch"] as const) {
+      await page.goto("https://company.test/company/channels?cold=verify");
+      await builder.click();
+      await connection.getByRole("button", { name: "Verify with GitHub" }).click();
+      if (changed === "switch") {
+        await page.evaluate(() => (window as ColdWindow).switchFixtureAccountSameWorkspace());
+        await connection.waitFor({ state: "hidden" });
+        await page.evaluate(() => (window as ColdWindow).finishVerification("ok"));
+        await page.locator('[data-agent-host-label="Linux Box"]').waitFor();
+      } else {
+        await page.evaluate(() => (window as ColdWindow).finishVerification("reassigned"));
+        await connection.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => typeof (window as ColdWindow).connectBuilder === "function");
+        await page.evaluate(() => (window as ColdWindow).connectBuilder());
+        await builder.locator('[data-host-presence="online"]').waitFor();
+      }
+      assert.equal(new URL(page.url()).pathname, "/company/channels");
+    }
+  });
+
+  await t.test("a stopped local Mac uses the nested identity after sync and resumes the original agent in place", async () => {
+    await page.goto("https://company.test/company/channels?cold=stopped");
+    await page.locator('[data-slot="nav-column"]').waitFor();
+    assert.deepEqual(await page.evaluate(() => (window as ColdWindow).relayPairingChecks), []);
+    await page.evaluate(() => (window as ColdWindow).releaseBindings());
+    await builder.getByText("Offline").waitFor();
+    assert.equal(await page.evaluate(() => (window as ColdWindow).relayPairingChecks.includes(
+      "11111111-1111-4111-8111-111111111111")), false);
+    await builder.click();
+    await connection.waitFor();
+    assert.match(await connection.innerText(), /Builder[\s\S]*Mac mini[\s\S]*This Mac/);
+    assert.doesNotMatch(await connection.innerText(), /verify|pair|sign in|unavailable/i);
+    await shot("local-start-failed");
+    await connection.getByRole("button", { name: "Start agents on this Mac" }).click();
+    await page.waitForURL("**/env-builder/thr-mac-mini-builder");
+    assert.equal(await page.evaluate(() => (window as ColdWindow).fixtureMenuCalls.filter((row) => row[0] === "resume").length), 1);
   });
 
   await t.test("empty workspace offers creation and invitations, then opens #general", async () => {
@@ -1294,7 +1413,8 @@ test("generated stock router renders company pages and discards view state on wo
 
     // The question before a host is removed names the agents here that lose it, and says it is permanent.
     const macMiniRow = page.locator('[data-slot="owner-host-row"][data-device-id="11111111-1111-4111-8111-111111111111"]');
-    await macMiniRow.locator('[data-action="remove-host"]').click();
+    await macMiniRow.getByRole("button", { name: "Manage Mac mini" }).click();
+    await page.getByRole("menuitem", { name: "Remove host" }).click();
     const removeHost = page.locator('[data-slot="nav-confirm-dialog"]');
     await removeHost.waitFor();
     assert.match(await removeHost.innerText(), /Remove Mac mini\?/);
@@ -1486,7 +1606,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.38",
+              appVersion: "0.3.39",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1802,7 +1922,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.38",
+            appVersion: "0.3.39",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,

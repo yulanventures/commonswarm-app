@@ -572,7 +572,7 @@ test("buildOwnerHostDirectory maps all PR 3 presence states and includes only re
       ["host_update_required", "Update host"],
       ["not_paired", "Pair host"],
       ["identity_changed", "Identity changed"],
-      ["sign_in_required", "Sign in again"],
+      ["sign_in_required", "Verification needed"],
       ["device_limit", "Device limit"],
       ["key_revoked", "Revoked"],
     ],

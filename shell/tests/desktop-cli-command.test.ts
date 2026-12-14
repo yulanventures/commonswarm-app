@@ -85,7 +85,7 @@ function makeBridgeHarness(cliCommand: DesktopCliCommandManager) {
         enabled: false,
         status: "disabled",
         channel: "latest",
-        currentVersion: "0.3.38",
+        currentVersion: "0.3.39",
         availableVersion: null,
         downloadedVersion: null,
         downloadPercent: null,
@@ -128,7 +128,7 @@ function makeBridgeHarness(cliCommand: DesktopCliCommandManager) {
       branding: {
         baseName: "CommonSwarm",
         displayName: "CommonSwarm",
-        version: "0.3.38",
+        version: "0.3.39",
         environment: "production",
         channel: "latest",
       },

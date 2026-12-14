@@ -50,7 +50,7 @@ export function shellViewStateStorageKey(originHash: string, loginId: string): s
 
 export type ShellAuthProvider = "github" | "google";
 export type ShellSignInMethod = "oauth" | "email-otp" | "password";
-export type ShellSignInPurpose = "signed-out" | "add-account" | "invite";
+export type ShellSignInPurpose = "signed-out" | "add-account" | "invite" | "verify-account";
 
 export interface ShellUserIdentity {
   readonly id: string;
@@ -93,6 +93,11 @@ export interface OAuthCallbackAttempt {
   readonly attemptId: string;
   readonly provider: ShellAuthProvider;
   readonly purpose: ShellSignInPurpose;
+  /** Only a fresh proof for the login already in use. Never an account switch. */
+  readonly verification?: Pick<PinnedAccountContext, "loginId" | "userId" | "workspaceId" | "viewGeneration"> & {
+    /** Opaque UI hint only. Never used as a URL or as authentication/authorization. */
+    readonly selection?: string;
+  };
   readonly state: string;
   readonly pkceVerifier: string;
   readonly pkceChallenge: string;

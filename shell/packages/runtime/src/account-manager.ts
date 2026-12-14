@@ -645,6 +645,7 @@ export class ShellAccountManager {
     provider: ShellAuthProvider;
     purpose: ShellSignInPurpose;
     callbackUrl: string;
+    verificationSelection?: string;
   }): { attempt: OAuthCallbackAttempt; authorizeUrl: string } {
     this.assertNotDestroyed();
     if (this.registeredCallbacks.size === 0 && this.activeEphemeralCallback === null) {
@@ -661,6 +662,10 @@ export class ShellAccountManager {
       );
     }
 
+    const current = input.purpose === "verify-account" ? this.pinContext() : null;
+    if (input.purpose === "verify-account" && (!current || !current.isCurrent())) {
+      throw new ShellAuthError("not_signed_in", "Open your account before verifying this device.");
+    }
     const nowMs = this.now();
     this.loginGeneration += 1;
     const state = generateBase64UrlToken(32);
@@ -672,6 +677,11 @@ export class ShellAccountManager {
       attemptId: globalThis.crypto.randomUUID(),
       provider: input.provider,
       purpose: input.purpose,
+      ...(current ? { verification: Object.freeze({
+        loginId: current.loginId, userId: current.userId, workspaceId: current.workspaceId,
+        viewGeneration: current.viewGeneration,
+        ...(input.verificationSelection ? { selection: input.verificationSelection } : {}),
+      }) } : {}),
       state,
       pkceVerifier,
       pkceChallenge,
@@ -734,6 +744,14 @@ export class ShellAccountManager {
       const parsed = JSON.parse(raw) as Partial<OAuthCallbackAttempt>;
       if (
         typeof parsed.attemptId === "string" &&
+        (parsed.purpose === "signed-out" || parsed.purpose === "add-account" ||
+          parsed.purpose === "invite" || parsed.purpose === "verify-account") &&
+        (parsed.purpose === "verify-account"
+          ? typeof parsed.verification?.loginId === "string" && typeof parsed.verification.userId === "string" &&
+            (parsed.verification.workspaceId === null || typeof parsed.verification.workspaceId === "string") &&
+            Number.isSafeInteger(parsed.verification.viewGeneration) &&
+            (parsed.verification.selection === undefined || typeof parsed.verification.selection === "string")
+          : parsed.verification === undefined) &&
         (parsed.provider === "github" || parsed.provider === "google") &&
         typeof parsed.state === "string" &&
         typeof parsed.pkceVerifier === "string" &&
@@ -807,7 +825,7 @@ export class ShellAccountManager {
     rawCallbackUrl: string;
     replaceUrl?: (cleanUrl: string) => void;
     signal?: AbortSignal | undefined;
-  }): Promise<{ account: ShellAccountRecord; scrubbedUrl: string }> {
+  }): Promise<{ account: ShellAccountRecord; scrubbedUrl: string; verifiedExistingLogin?: NonNullable<OAuthCallbackAttempt["verification"]> }> {
     this.assertNotDestroyed();
     const parsed = new URL(input.rawCallbackUrl);
     const scrubbed = scrubAuthCallbackUrl(input.rawCallbackUrl);
@@ -899,11 +917,50 @@ export class ShellAccountManager {
       user: verifiedUser,
     };
 
+    if (attempt.purpose === "verify-account") {
+      const account = await this.verifyExistingLogin(verifiedTokens, attempt);
+      return { account, scrubbedUrl: scrubbed.cleanUrl, verifiedExistingLogin: attempt.verification! };
+    }
     const account = await this.commitSignedInSession(verifiedTokens, {
       expectedAllSignOutGen: attempt.allSignOutGen,
       expectedLoginGeneration: attempt.loginGeneration,
     });
     return { account, scrubbedUrl: scrubbed.cleanUrl };
+  }
+
+  /** Refresh the verified login in its own slot, preserving the workspace, drafts and keys.
+   * A browser redirect starts a new manager. Only an existing, still-owned login can resume.
+   * Desktop keeps its manager, so the exact initiating view must also be current. */
+  private async verifyExistingLogin(tokens: ShellSessionTokens, attempt: OAuthCallbackAttempt): Promise<ShellAccountRecord> {
+    const identity = attempt.verification;
+    try {
+      if (!identity || tokens.user.id !== identity.userId) {
+        throw new ShellAuthError("identity_mismatch", "Choose the account already open in CommonSwarm.");
+      }
+      return await this.withOwnedLoginLock(identity.loginId, (owned) => {
+        const table = this.readOwnershipUnlocked();
+        const record = table.accounts.find(a => a.loginId === identity.loginId && a.userId === identity.userId);
+        const restoring = this.attemptStorage !== null && this.activeLoginId === null && this.viewGeneration === 0;
+        if (!owned || !record || this.destroyed || this.loginGeneration !== attempt.loginGeneration ||
+            this.now() >= attempt.expiresAtMs || table.allSignOutGen !== attempt.allSignOutGen ||
+            this.readSlotUnlocked(identity.loginId)?.user.id !== identity.userId ||
+            (!restoring && (this.activeLoginId !== identity.loginId ||
+              this.activeWorkspaceId !== identity.workspaceId || this.viewGeneration !== identity.viewGeneration))) {
+          throw new ShellAuthError("stale_context", "This verification is no longer current.");
+        }
+        this.writeSlotUnlocked(identity.loginId, tokens);
+        if (restoring) {
+          this.activeLoginId = identity.loginId;
+          this.viewGeneration += 1;
+          this.emitChange();
+        }
+        return record;
+      });
+    } catch (error) {
+      // Discard only the unused exchange, outside the ownership lock.
+      await this.goTrue.signOutLocal(tokens.accessToken).catch(() => {});
+      throw error;
+    }
   }
 
   /**

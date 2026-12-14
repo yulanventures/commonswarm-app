@@ -102,6 +102,7 @@ import {
 } from "../../../packages/cloud-transport/src/index.ts";
 import {
   ShellAccountManager,
+  ShellAuthError,
   ShellConnectionManager,
   createInProcessLockPort,
 } from "../../../packages/runtime/src/index.ts";
@@ -704,6 +705,11 @@ export class DesktopHost {
   private activeLoopback: {
     readonly handle: EphemeralLoopbackHandle;
     attemptId: string | null;
+  } | null = null;
+  private oauthStartGeneration = 0;
+  private pendingVerification: {
+    readonly attemptId: string;
+    readonly finish: (result: "verified" | "identity_mismatch" | "verification_failed") => void;
   } | null = null;
   private activeMcpOAuthLoopback: {
     readonly handle: EphemeralLoopbackHandle;
@@ -4469,11 +4475,30 @@ export class DesktopHost {
   }
 
   private async closeActiveLoopback(): Promise<void> {
+    this.oauthStartGeneration++;
+    this.pendingVerification?.finish("verification_failed");
     if (this.activeLoopback) {
       const { handle } = this.activeLoopback;
       this.activeLoopback = null;
       await handle.close();
     }
+  }
+
+  // Only the initiating renderer call waits for verification. It gets an outcome,
+  // never the callback URL, a token, or a new account. A newer attempt cancels it.
+  private waitForVerification(attemptId: string): Promise<"verified" | "identity_mismatch" | "verification_failed"> {
+    return new Promise((resolve) => {
+      const finish = (result: "verified" | "identity_mismatch" | "verification_failed") => {
+        if (this.pendingVerification?.attemptId !== attemptId) return;
+        clearTimeout(timer);
+        this.pendingVerification = null;
+        if (result !== "verified") this.accounts.cancelOAuthAttempt(attemptId);
+        resolve(result);
+      };
+      const timer = setTimeout(() => finish("verification_failed"), SIGN_IN_ATTEMPT_TTL_MS);
+      timer.unref();
+      this.pendingVerification = { attemptId, finish };
+    });
   }
 
   private async closeLoopbackIfMatches(target: EphemeralLoopbackHandle | null): Promise<void> {
@@ -4506,11 +4531,17 @@ export class DesktopHost {
         : { handle: options.loopbackHandle, attemptId: null }
       : this.activeLoopback;
     const attemptBefore = this.accounts.getOutstandingOAuthAttemptMeta();
+    const verification = attemptBefore && this.pendingVerification?.attemptId === attemptBefore.attemptId
+      ? this.pendingVerification : null;
 
     let succeeded = false;
     try {
       const res = await this.accounts.completeOAuthCallback({ rawCallbackUrl });
       succeeded = true;
+      if (res.verifiedExistingLogin) {
+        verification?.finish("verified");
+        return { account: res.account };
+      }
       // The one place enrollment authority is created: an interactive primary sign-in that just
       // completed in this app, for the account that is now active.
       const signedIn = this.accounts.getActiveAccount();
@@ -4523,6 +4554,12 @@ export class DesktopHost {
         this.scheduleHostAutomation();
       }
       return { account: res.account };
+    } catch (error) {
+      if (verification && this.accounts.getOutstandingOAuthAttemptMeta()?.attemptId !== verification.attemptId) {
+        verification.finish(error instanceof ShellAuthError && error.code === "identity_mismatch"
+          ? "identity_mismatch" : "verification_failed");
+      }
+      throw error;
     } finally {
       if (options.fromLoopback) {
         // Loopback server closes itself immediately after sending the HTTP response.
@@ -4577,8 +4614,18 @@ export class DesktopHost {
         }
 
         case DESKTOP_IPC_CHANNELS.AUTH_BEGIN_OAUTH: {
-          const { provider, purpose } = parseBeginOAuthPayload(rawPayload);
-          await this.closeActiveLoopback();
+          const { provider, purpose, context } = parseBeginOAuthPayload(rawPayload);
+          const verification = context ? assertAuthoritativeState(this.accounts, context) : null;
+          const closing = this.closeActiveLoopback();
+          const generation = this.oauthStartGeneration;
+          await closing;
+          const assertCurrent = () => {
+            if (generation !== this.oauthStartGeneration) {
+              throw new DesktopIpcSecurityError("stale_context", "Another sign-in has started.");
+            }
+            if (verification) assertPinnedContextCurrent(verification);
+          };
+          assertCurrent();
           const strategy = resolvePreferredCallbackMode({
             claimedHttpsCallbackUrl: this.claimedHttpsCallbackUrl,
             allowLoopback: this.allowLoopbackCallback,
@@ -4593,6 +4640,12 @@ export class DesktopHost {
                 await this.handleNativeOAuthCallback(url, { fromLoopback: true, loopbackHandle: handle });
               },
             });
+            try {
+              assertCurrent();
+            } catch (error) {
+              await handle.close();
+              throw error;
+            }
             startedLoopback = { handle, attemptId: null };
             this.activeLoopback = startedLoopback;
             this.accounts.setEphemeralLoopbackCallback(handle.callbackUrl);
@@ -4612,8 +4665,17 @@ export class DesktopHost {
               startedLoopback.attemptId = attempt.attemptId;
             }
             const safeAuthUrl = validateExternalAuthorizeUrl(authorizeUrl, this.config);
+            const outcome = verification ? this.waitForVerification(attempt.attemptId) : null;
             await this.openExternal(safeAuthUrl);
+            if (outcome) {
+              const result = await outcome;
+              assertCurrent();
+              if (result !== "verified") {
+                throw new DesktopIpcSecurityError(result, "Could not verify the current account.");
+              }
+            }
           } catch (err) {
+            if (generation === this.oauthStartGeneration) this.pendingVerification?.finish("verification_failed");
             if (startedLoopback) {
               await this.closeLoopbackIfMatches(startedLoopback.handle);
             }

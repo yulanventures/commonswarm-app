@@ -14,7 +14,7 @@ import {
   type DiagnosticLogEntry,
 } from "../packages/contracts/src/index.ts";
 import { remoteStockEnvironmentId } from "../packages/contracts/src/stock-scope.ts";
-import { localHostDiagnostic, type DesktopLocalHostStatusSnapshot } from "../apps/web/src/agents/desktop-onboarding.ts";
+import { localHostDiagnostic, readScopedLocalHost, type DesktopLocalHostStatusSnapshot } from "../apps/web/src/agents/desktop-onboarding.ts";
 import type { DesktopLocalHostingStatus } from "../apps/web/src/desktop-bridge.ts";
 import { buildDebugSettingsView } from "../apps/web/src/company/debug-settings-model.ts";
 import {
@@ -55,7 +55,7 @@ function baseLocalStatus(
     state: hosting.state === "running" ? "running" : "stopped",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.38",
+    appVersion: "0.3.39",
     deviceId: hosting.deviceId,
     deviceGeneration: hosting.deviceGeneration,
     ownerUserId: hosting.ownedByThisAccount ? OWNER : null,
@@ -89,6 +89,35 @@ function sampleHostEntry(over: Partial<OwnerHostEntry> = {}): OwnerHostEntry {
     ...over,
   };
 }
+
+test("local identity waits for workspace sync, retries a stale read and drops late results on switch", async () => {
+  const sync = Promise.withResolvers<void>();
+  let active = true;
+  const pinned = { loginId: "login", userId: OWNER, workspaceId: WS, viewGeneration: 1, isCurrent: () => active };
+  const auth = { waitForPendingSync: () => sync.promise };
+  const stopped = baseLocalStatus({
+    state: "stopped", hostProfile: "embedded", ownedByThisAccount: true, deviceId: DEVICE_A,
+    deviceGeneration: 1, pairingMode: null, pairingModeExplicit: false,
+  }, { deviceId: null });
+  let reads = 0;
+  const first = readScopedLocalHost({
+    async getLocalHostStatus() {
+      return ++reads === 1 ? { ok: false, error: { code: "stale_context", message: "switching" } }
+        : { ok: true, data: stopped };
+    },
+  }, auth, pinned, () => true);
+  await Promise.resolve();
+  assert.equal(reads, 0);
+  sync.resolve();
+  assert.equal((await first)?.hosting?.deviceId, DEVICE_A);
+  assert.equal(reads, 2);
+  assert.equal(await readScopedLocalHost({
+    async getLocalHostStatus() {
+      active = false;
+      return { ok: true, data: stopped };
+    },
+  }, auth, pinned, () => true), null);
+});
 
 test("presentLocalHostingCard covers all 7 PR 4 states and hides every detail for foreign_owner", () => {
   const running = presentLocalHostingCard(
@@ -318,8 +347,8 @@ test("presentOwnerHostRow hides manual Pair for connecting hosts, keeps identity
   // Recovery states map cleanly without auto-approving changed identity.
   const cases: readonly [OwnerHostPresenceKind, string, boolean][] = [
     ["identity_changed", "pair_manual_warning", true],
-    ["sign_in_required", "accounts", true],
-    ["key_revoked", "accounts", true],
+    ["sign_in_required", "verify_client", true],
+    ["key_revoked", "control_keys", true],
     ["device_limit", "control_keys", true],
     ["host_update_required", "none", true],
   ];
@@ -329,6 +358,14 @@ test("presentOwnerHostRow hides manual Pair for connecting hosts, keeps identity
     });
     assert.equal(row.actionKind, expectedAction, `action for ${kind}`);
     assert.equal(Boolean(row.note), expectNote, `note for ${kind}`);
+  }
+  for (const online of [true, false]) {
+    const row = presentOwnerHostRow(sampleHostEntry({ presenceKind: "sign_in_required", online }), {
+      directoryLoaded: true,
+    });
+    assert.equal(row.badgeLabel, online ? "Recently active" : "Offline");
+    assert.doesNotMatch(JSON.stringify(row), /sign in again/i);
+    assert.equal(row.badgeTone, "idle");
   }
 });
 
@@ -487,7 +524,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
 
   const poisonedDesktopSnapshot: DesktopDebugLogSnapshot = {
     runtime: "desktop",
-    appVersion: "0.3.38",
+    appVersion: "0.3.39",
     platform: "darwin",
     arch: "arm64",
     entries: [
@@ -540,7 +577,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   });
 
   const serialized = JSON.stringify(viewA);
-  assert.equal(viewA.appVersion, "0.3.38");
+  assert.equal(viewA.appVersion, "0.3.39");
   assert.equal(viewA.keyStatusLabel, "Ready");
   assert.equal(viewA.hosts.length, 1);
   assert.equal(viewA.entries.length, 2);
@@ -934,7 +971,7 @@ test("legacy snapshots without hosting require affirmative owner match and redac
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.38",
+    appVersion: "0.3.39",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId: OTHER_OWNER,
@@ -1152,7 +1189,7 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.38",
+    appVersion: "0.3.39",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId,

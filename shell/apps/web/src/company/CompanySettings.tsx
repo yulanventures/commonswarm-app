@@ -1,4 +1,4 @@
-import { CheckIcon, CopyIcon, LaptopIcon, MonitorIcon, RefreshCwIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, EllipsisIcon, LaptopIcon, MonitorIcon, RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import type { DesktopDebugLogSnapshot } from "../../../../packages/contracts/src/index.ts";
 import { canRenameWorkspace } from "../../../../packages/runtime/src/index.ts";
@@ -10,6 +10,7 @@ import {
 } from "../../../../packages/session-client/src/owner-pairing.ts";
 import {
   detectDesktopOnboardingBridge,
+  readScopedLocalHost,
   type DesktopLocalHostStatusSnapshot,
 } from "../agents/desktop-onboarding.ts";
 import { Button, Input, SettingsGroup, StatusPill, Switch } from "../kit/index.ts";
@@ -31,6 +32,7 @@ import {
   type CompanySettingsSectionId,
 } from "./host-directory-context.tsx";
 import { EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT } from "./host-directory-view.ts";
+import { AgentConnectionDialog, verificationTitle } from "./AgentConnectionDialog.tsx";
 import {
   formatShortOpaqueId,
   mapLocalOwnerActionError,
@@ -125,13 +127,9 @@ function useFencedLocalHostStatus(refreshTick: number) {
     let revision = 0;
     const read = async () => {
       const current = ++revision;
-      await runtime.desktopAuth?.waitForPendingSync();
-      if (!active || !context.isCurrent(workspaceId)) return;
-      const result = await bridge.getLocalHostStatus({
-        context: { loginId: context.loginId, workspaceId, viewGeneration: context.viewGeneration },
-      });
+      const status = await readScopedLocalHost(bridge, runtime.desktopAuth, context, () => active && current === revision);
       if (active && current === revision && context.isCurrent(workspaceId)) {
-        setState({ scopeKey, status: result.ok ? result.data : null });
+        setState({ scopeKey, status });
       }
     };
     const refresh = () => {
@@ -327,6 +325,7 @@ function HostsAndDevicesSettings() {
     manualPairingOpen: false,
   });
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [verifyingScope, setVerifyingScope] = useState<string | null>(null);
 
   const scopedUi =
     uiState.scopeKey === scopeKey
@@ -491,7 +490,14 @@ function HostsAndDevicesSettings() {
 
   const localHostRow = hostRows.find((row) => row.isLocalMac) ?? null;
   const remoteRows = hostRows.filter((row) => !row.isLocalMac);
-  const visibleRows = bridge ? remoteRows : hostRows;
+  const otherRows = bridge ? remoteRows : hostRows;
+  const oldInstallations = otherRows.filter((row) => row.agentCount === 0 &&
+    row.presenceKind === "host_update_required" && row.badgeTone === "needs-you");
+  const visibleRows = otherRows.filter((row) => !oldInstallations.includes(row));
+  const verifyClient = visibleRows.some((row) => row.actionKind === "verify_client");
+  useEffect(() => {
+    if (!verifyClient || verifyingScope !== scopeKey) setVerifyingScope(null);
+  }, [verifyClient, verifyingScope, scopeKey]);
   /** This Mac is removed only by the account that hosts on it. */
   const mayRemove = (row: (typeof hostRows)[number]) =>
     row.canRemove && (!(bridge && row.isLocalMac) || Boolean(localCard?.ownedByThisAccount));
@@ -523,9 +529,10 @@ function HostsAndDevicesSettings() {
     return (event: MouseEvent<HTMLElement>) => {
       event.preventDefault();
       const scope = scopeKey;
+      const trigger = event.type === "click" ? event.currentTarget.getBoundingClientRect() : null;
       void showMenu(hostMenu({ canRemove: mayRemove(row) }), {
-        position: { x: event.clientX, y: event.clientY },
-        source: event.button === -1 ? "keyboard" : "mouse",
+        position: trigger ? { x: trigger.left, y: trigger.bottom } : { x: event.clientX, y: event.clientY },
+        source: event.button === -1 || (trigger && !event.detail) ? "keyboard" : "mouse",
       })
         .then((picked) => {
           // A menu left open across an account or workspace switch answers for nothing.
@@ -540,6 +547,19 @@ function HostsAndDevicesSettings() {
         })
         .catch(() => {});
     };
+  };
+
+  const moreActions = (row: (typeof hostRows)[number]) => {
+    const showMenu = hostMenuFor(row);
+    return showMenu ? (
+      <Button tone="quiet" iconOnly size="xs" aria-label={`Manage ${row.label}`} aria-haspopup="menu"
+        disabled={busyAction !== null} onClick={showMenu}>
+        <EllipsisIcon className="size-4" aria-hidden="true" />
+      </Button>
+    ) : mayRemove(row) ? (
+      <Button tone="quiet" size="xs" disabled={busyAction !== null}
+        onClick={() => patchUi({ confirmRemoveDeviceId: row.deviceId, errorMessage: null })}>Remove</Button>
+    ) : null;
   };
 
   return (
@@ -576,17 +596,16 @@ function HostsAndDevicesSettings() {
                 <LaptopIcon className="size-4 shrink-0 text-ink-muted" aria-hidden="true" />
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-ink text-sm">This Mac</span>
+                    <span className="truncate font-medium text-ink text-sm">{localHostRow?.label ?? "This Mac"}</span>
                     <StatusPill tone={localCard.badgeTone}>{localCard.badgeLabel}</StatusPill>
                   </div>
                   {localCard.message ? (
                     <span data-slot="local-host-message" className="text-ink-muted text-xs">
                       {localCard.message}
                     </span>
-                  ) : localCard.shortDeviceId ? (
-                    <span data-slot="local-host-meta" className="font-mono text-ink-muted text-xs">
-                      {localCard.shortDeviceId}
-                      {localCard.deviceGeneration !== null ? ` · gen ${localCard.deviceGeneration}` : ""}
+                  ) : localHostRow ? (
+                    <span className="text-ink-muted text-xs">
+                      {localHostRow.agentCount === 1 ? "1 agent" : `${localHostRow.agentCount} agents`}
                     </span>
                   ) : null}
                 </div>
@@ -674,18 +693,7 @@ function HostsAndDevicesSettings() {
                   </Button>
                 ) : null}
 
-                {localHostRow && mayRemove(localHostRow) ? (
-                  <Button
-                    type="button"
-                    tone="quiet"
-                    size="xs"
-                    data-action="remove-host"
-                    disabled={busyAction !== null}
-                    onClick={() => patchUi({ confirmRemoveDeviceId: localHostRow.deviceId, errorMessage: null })}
-                  >
-                    Remove
-                  </Button>
-                ) : null}
+                {localHostRow && localCard.ownedByThisAccount && moreActions(localHostRow)}
               </div>
             </div>
 
@@ -697,7 +705,7 @@ function HostsAndDevicesSettings() {
                     {!localCard.serverAccountAutoActive
                       ? "Manual verification code required while automatic connection is off on the server."
                       : localCard.pairingMode === "account_auto"
-                        ? "Your signed-in devices connect automatically."
+                        ? "Your other devices can open agents on this Mac."
                         : "Require a manual verification code for new clients."}
                   </span>
                 </div>
@@ -721,7 +729,19 @@ function HostsAndDevicesSettings() {
         </GroupBlock>
       ) : null}
 
-      <GroupBlock title={bridge ? "Other machines" : "Your machines"} count={visibleRows.length}>
+      <GroupBlock title={bridge ? "Other computers" : "Your computers"} count={visibleRows.length}>
+        {verifyClient && (
+          <div data-slot="verify-client" className="flex flex-wrap items-center gap-3 px-1 pb-2">
+            <p className="min-w-0 flex-1 basis-48 text-sm text-ink-secondary">Confirm your account once to open these agents.</p>
+            <Button size="sm" tone="primary" onClick={() => setVerifyingScope(scopeKey)}>
+              {verificationTitle(Boolean(runtime.desktopAuth))}
+            </Button>
+          </div>
+        )}
+        {verifyClient && verifyingScope === scopeKey && (
+          <AgentConnectionDialog key={scopeKey} onClose={() => setVerifyingScope(null)}
+            onRefresh={refreshAll} refreshing={Boolean(directoryCtx?.pending)} />
+        )}
         {visibleRows.length > 0 ? (
           <SettingsGroup data-slot="owner-hosts-list">
             {visibleRows.map((row) => (
@@ -744,15 +764,9 @@ function HostsAndDevicesSettings() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate font-medium text-ink text-sm">{row.label}</span>
                         <StatusPill tone={row.badgeTone}>{row.badgeLabel}</StatusPill>
-                        {row.pairingModeLabel ? (
-                          <span className="rounded bg-subtle px-1.5 py-0.5 text-ink-muted text-[11px]">
-                            {row.pairingModeLabel}
-                          </span>
-                        ) : null}
                       </div>
                       <span className="text-ink-muted text-xs">
                         {row.agentCount === 1 ? "1 agent" : `${row.agentCount} agents`}
-                        {row.shortDeviceId ? ` · ${row.shortDeviceId}` : ""}
                       </span>
                     </div>
                   </div>
@@ -769,17 +783,6 @@ function HostsAndDevicesSettings() {
                       </Button>
                     ) : null}
 
-                    {row.actionKind === "accounts" && shellActions?.openSettingsSection ? (
-                      <Button
-                        type="button"
-                        tone="secondary"
-                        size="xs"
-                        onClick={() => shellActions.openSettingsSection?.("accounts")}
-                      >
-                        Accounts
-                      </Button>
-                    ) : null}
-
                     {row.actionKind === "control_keys" && shellActions?.openSettingsSection ? (
                       <Button
                         type="button"
@@ -791,22 +794,11 @@ function HostsAndDevicesSettings() {
                       </Button>
                     ) : null}
 
-                    {mayRemove(row) ? (
-                      <Button
-                        type="button"
-                        tone="quiet"
-                        size="xs"
-                        data-action="remove-host"
-                        disabled={busyAction !== null}
-                        onClick={() => patchUi({ confirmRemoveDeviceId: row.deviceId, errorMessage: null })}
-                      >
-                        Remove
-                      </Button>
-                    ) : null}
+                    {moreActions(row)}
                   </div>
                 </div>
                 {row.note ? (
-                  <p className="pl-7 text-needs-you-ink text-xs">{row.note}</p>
+                  <p className="pl-7 text-ink-secondary text-xs">{row.note}</p>
                 ) : null}
               </div>
             ))}
@@ -815,10 +807,24 @@ function HostsAndDevicesSettings() {
           <SettingsGroup>
             <div className="px-4 py-4 text-ink-muted text-sm">
               {directorySnapshot.directoryLoaded
-                ? "No other machines connected."
-                : "Checking connected machines."}
+                ? "No other computers connected."
+                : "Checking connected computers."}
             </div>
           </SettingsGroup>
+        )}
+        {oldInstallations.length > 0 && (
+          <details className="text-sm text-ink-muted">
+            <summary className="cursor-pointer p-1">Older installations ({oldInstallations.length})</summary>
+            <SettingsGroup>
+              {oldInstallations.map((row) => (
+                <div key={row.deviceId} onContextMenu={hostMenuFor(row)} className="flex items-center gap-3 px-4 py-3">
+                  <span className="min-w-0 flex-1 truncate text-ink">{row.label}</span>
+                  <span className="text-xs">No agents here</span>
+                  {moreActions(row)}
+                </div>
+              ))}
+            </SettingsGroup>
+          </details>
         )}
       </GroupBlock>
 
