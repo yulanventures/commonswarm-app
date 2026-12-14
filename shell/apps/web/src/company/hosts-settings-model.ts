@@ -11,7 +11,7 @@
  * - Manual pairing is surfaced only for `manual_pairing_required` (`not_paired`) or fail-closed
  *   `identity_changed` verification, never forced onto `account_auto` hosts.
  */
-import type { DesktopLocalHostStatusSnapshot } from "../agents/desktop-onboarding.ts";
+import { localHostStartFailure, type DesktopLocalHostStatusSnapshot } from "../agents/desktop-onboarding.ts";
 import type { DesktopLocalHostingState, DesktopLocalHostingStatus } from "../desktop-bridge.ts";
 import type { StatusTone } from "../kit/index.ts";
 import {
@@ -319,7 +319,15 @@ export function presentLocalHostingCard(
   if (!status) return null;
   const serverAccountAutoActive = options?.serverAccountAutoActive === true;
   if (status.hosting) {
-    return presentFromHostingStatus(status.hosting, serverAccountAutoActive);
+    const card = presentFromHostingStatus(status.hosting, serverAccountAutoActive);
+    const failure = localHostStartFailure(status);
+    if (failure) {
+      return { ...card, badgeLabel: "Offline", badgeTone: "needs-you", message: failure, canResume: true };
+    }
+    if (card.state === "stopped" && card.ownedByThisAccount && card.hostProfile === "embedded" && status.state === "starting") {
+      return { ...card, badgeLabel: "Starting", message: null };
+    }
+    return card;
   }
   const isEmbedded = status.mode === "embedded";
   const normalizedCurrent =

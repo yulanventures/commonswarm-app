@@ -650,7 +650,7 @@ function HostsAndDevicesSettings() {
                       )
                     }
                   >
-                    Resume hosting
+                    {localCard.state === "stopped" ? "Try again" : "Resume hosting"}
                   </Button>
                 ) : null}
 

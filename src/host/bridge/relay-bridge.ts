@@ -52,6 +52,18 @@ export const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
 export const DEFAULT_RECONNECT_BASE_MS = 500;
 export const DEFAULT_RECONNECT_MAX_MS = 30_000;
 
+// WebSocket clients (including Electron's undici) cannot send protocol codes 1008/1009.
+// Use the same application code as the session client. 4409 is reserved for fencing.
+function closeForFrameLimit(ws: RelayWebSocketLike | null, reason: string): void {
+  if (!ws || ws.readyState >= 2) return;
+  try {
+    ws.close(4408, reason);
+  } catch {
+    // A transport rejecting the reason must not take down the bridge's IPC listener.
+    try { ws.close(); } catch { /* already closing */ }
+  }
+}
+
 export type BridgeConnectionState =
   | "stopped"
   | "disconnected"
@@ -1133,7 +1145,13 @@ export class RelayBridge {
       binding_epoch: event.frame.binding_epoch,
       payload: event.frame,
     });
-    if (Buffer.byteLength(direct, "utf8") <= MAX_WS_FRAME_BYTES) {
+    const directBytes = Buffer.byteLength(direct, "utf8");
+    // Installing a producer ticket starts all the broker's subscriptions before auth_ok.
+    // Keep a frame of room for beacons and control traffic. Excess initial snapshots use
+    // the same bounded, acknowledged stream as a snapshot larger than a single frame.
+    const deferSnapshot = isNativeSnapshot && this.state !== "connected" &&
+      this.sendQueue.queuedBytes + directBytes + MAX_WS_FRAME_BYTES > this.sendQueue.maxQueueBytes;
+    if (directBytes <= MAX_WS_FRAME_BYTES && !deferSnapshot) {
       this.enqueueAndDrain(direct, false);
       return;
     }
@@ -1157,13 +1175,26 @@ export class RelayBridge {
     readonly innerJson: string;
   }): void {
     const streamId = randomUUID();
-    const chunks = encodeChunkedFrames({
-      chunkId: streamId,
-      bindingId: params.bindingId,
-      bindingEpoch: params.bindingEpoch,
-      payloadKind: params.payloadKind,
-      data: params.innerJson,
-    });
+    let chunks: ReturnType<typeof encodeChunkedFrames>;
+    try {
+      chunks = encodeChunkedFrames({
+        chunkId: streamId,
+        bindingId: params.bindingId,
+        bindingEpoch: params.bindingEpoch,
+        payloadKind: params.payloadKind,
+        data: params.innerJson,
+      });
+    } catch (error) {
+      if (!(error instanceof FramingLimitError)) throw error;
+      this.lastError = error.message;
+      closeForFrameLimit(this.ws, error.code);
+      return;
+    }
+    if (this.pendingChunks.length + chunks.length > this.maxPendingChunks) {
+      this.lastError = "Pending chunk stream ceiling exceeded.";
+      closeForFrameLimit(this.ws, "backpressure_chunk_stream_full");
+      return;
+    }
     for (const chunk of chunks) {
       const serialized = JSON.stringify({
         type: "ChunkFrame",
@@ -1179,11 +1210,6 @@ export class RelayBridge {
         payload: chunk.data_base64,
       });
       assertWsFrameWithinLimit(serialized);
-      if (this.pendingChunks.length >= this.maxPendingChunks) {
-        this.lastError = "Pending chunk stream ceiling exceeded.";
-        this.ws?.close(1008, "backpressure_chunk_stream_full");
-        return;
-      }
       this.pendingChunks.push({
         frame: serialized,
         chunkKey: `${chunk.chunk_id}:${chunk.chunk_index}`,
@@ -1263,6 +1289,9 @@ export class RelayBridge {
   }
 
   private pumpPendingChunks(): void {
+    // Chunks consume window slots only on dequeue. Before auth they would fill the
+    // entire send queue without consuming a single slot, starving the next binding.
+    if (this.state !== "connected" || this.ws?.readyState !== 1) return;
     this.pumpChunkQueue(this.pendingChunks, this.sendQueue);
     this.pumpChunkQueue(this.pendingDelegatedChunks, this.delegatedSendQueue);
   }
@@ -1303,7 +1332,7 @@ export class RelayBridge {
     } catch (err) {
       if (err instanceof FramingLimitError) {
         this.lastError = err.message;
-        if (!delegated) this.ws?.close(err.wsCloseCode, err.code);
+        if (!delegated) closeForFrameLimit(this.ws, err.code);
       } else {
         throw err;
       }
@@ -1419,7 +1448,7 @@ export class RelayBridge {
       assertWsFrameWithinLimit(text);
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : "Frame exceeded 64 KiB.";
-      this.ws?.close(1009, "frame_too_large");
+      closeForFrameLimit(sourceWs, "frame_too_large");
       return;
     }
 
@@ -1473,8 +1502,8 @@ export class RelayBridge {
           this.lastConnectedAt = new Date(this.nowMs()).toISOString();
           this.lastError = null;
           this.scheduleReauth();
-          this.pumpPendingChunks();
           this.drainSendQueue();
+          this.pumpPendingChunks();
           this.pendingAuthResolve?.();
         }
         return;

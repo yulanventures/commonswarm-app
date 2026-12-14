@@ -2138,41 +2138,64 @@ export class EmbeddedHostSupervisor {
         if (this.options.runAsNode !== false) {
           bridgeEnv.ELECTRON_RUN_AS_NODE = "1";
         }
-        const bridgeChild = spawnFn(nodeExecPath, [workerEntryPath, "--role", "bridge"], {
-          env: bridgeEnv,
-          stdio: ["pipe", "pipe", "pipe"],
+        const bootstrap = JSON.stringify({
+          role: "bridge",
+          wakeStateDir,
+          wakeSeatsFile: join(wakeStateDir, "wake-seats.json"),
+          bridgeSocketPath: brokerReady.bridgeSocketPath ?? hostPaths.bridgeSocketPath,
+          bridgeAuthToken,
+          apiUrl: this.options.apiUrl,
+          ...(this.options.anonKey ? { anonKey: this.options.anonKey } : {}),
+          relayUrl,
         });
-        this.bridgeChild = bridgeChild;
-        this.persistManagedPids();
-
-        bridgeChild.stdin?.on("error", () => undefined);
-        bridgeChild.stdin?.end(
-          `${JSON.stringify({
-            role: "bridge",
-            wakeStateDir,
-            wakeSeatsFile: join(wakeStateDir, "wake-seats.json"),
-            bridgeSocketPath: brokerReady.bridgeSocketPath ?? hostPaths.bridgeSocketPath,
-            bridgeAuthToken,
-            apiUrl: this.options.apiUrl,
-            ...(this.options.anonKey ? { anonKey: this.options.anonKey } : {}),
-            relayUrl,
-          })}\n`,
-          "utf8",
-        );
-
-        const bridgeReady = await waitForWorkerReady(bridgeChild, "bridge", this.startupTimeoutMs);
-        assertStartCurrent();
-        assertIdentityConfirmed();
-      assertIdentityConfirmed();
-        this.relayReady = bridgeReady.relayReady === true;
-
-        bridgeChild.once("exit", (code, signal) => {
-          if (this.bridgeChild === bridgeChild) {
-            this.bridgeChild = null;
-            this.relayReady = false;
-            this.scheduleCrashRecovery("bridge", `${signal ?? code ?? "unknown"}`);
+        // A child can exit before the normal crash listener is installed. Retry just that
+        // child once, and only after it exited. A timeout must never leave two bridges.
+        for (let attempt = 0; ; attempt++) {
+          if (attempt > 0) {
+            await delay(this.restartBaseDelayMs);
+            assertStartCurrent();
+            assertIdentityConfirmed();
+            if (this.shutdownReserved || hostingBlockFor(canonicalStateDir, identity.deviceId).blocked) {
+              throw new StartFencedError();
+            }
+            if (leaseSignal.aborted || engineChild.exitCode !== null || engineChild.signalCode !== null ||
+                brokerChild.exitCode !== null || brokerChild.signalCode !== null) {
+              throw new Error("Embedded host exited during startup.");
+            }
           }
-        });
+          const bridgeChild = spawnFn(nodeExecPath, [workerEntryPath, "--role", "bridge"], {
+            env: bridgeEnv,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          this.bridgeChild = bridgeChild;
+          this.persistManagedPids();
+          bridgeChild.stdin?.on("error", () => undefined);
+          bridgeChild.stdin?.end(bootstrap + "\n", "utf8");
+          let ready: WorkerReadyPayload;
+          try {
+            ready = await waitForWorkerReady(bridgeChild, "bridge", this.startupTimeoutMs);
+          } catch {
+            assertStartCurrent();
+            assertIdentityConfirmed();
+            const exited = bridgeChild.exitCode !== null || bridgeChild.signalCode !== null;
+            if (attempt === 0 && exited && this.maxCrashRestarts > 0) continue;
+            // Child stderr can contain local paths and stacks. Keep it out of Desktop IPC.
+            throw Object.assign(new Error("This Mac couldn't start its relay connection."), {
+              code: "embedded_bridge_start_failed",
+            });
+          }
+          assertStartCurrent();
+          assertIdentityConfirmed();
+          this.relayReady = ready.relayReady === true;
+          bridgeChild.once("exit", (code, signal) => {
+            if (this.bridgeChild === bridgeChild) {
+              this.bridgeChild = null;
+              this.relayReady = false;
+              this.scheduleCrashRecovery("bridge", `${signal ?? code ?? "unknown"}`);
+            }
+          });
+          break;
+        }
       }
 
       engineChild.once("exit", (code, signal) => {

@@ -1486,7 +1486,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.37",
+              appVersion: "0.3.38",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1690,6 +1690,71 @@ test("generated stock router renders company pages and discards view state on wo
     }
   });
 
+  await t.test("New agent retries a failed host in place and never pairs an enrolled Mac again", async () => {
+    const nav = page.locator('[data-slot="nav-column"]');
+    await page.evaluate(() => {
+      const calls: string[] = [];
+      const listeners = new Set<() => void>();
+      const hosting = {
+        state: "stopped", hostProfile: "embedded", ownedByThisAccount: true,
+        deviceId: "11111111-1111-4111-8111-111111111111", deviceGeneration: 1,
+        pairingMode: null, pairingModeExplicit: false,
+      };
+      Object.assign(window, {
+        hostRetryCalls: calls,
+        commonswarmDesktop: {
+          async getLocalHostStatus() {
+            const running = hosting.state === "running";
+            return { ok: true, data: {
+              ...hosting, hosting: { ...hosting }, mode: "embedded", engineBundled: true,
+              state: running ? "running" : "error", ownerUserId: "u-maya",
+              errorCode: running ? null : "embedded_bridge_start_failed",
+              errorMessage: running ? null : "private worker stderr",
+            } };
+          },
+          onLocalHostStatusChanged(listener: () => void) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          async resumeHostingOnThisMac() {
+            calls.push("resume");
+            hosting.state = "running";
+            for (const listener of listeners) listener();
+            return { ok: true, data: { ...hosting } };
+          },
+          async detectLocalProviders() { return { ok: true, data: [] }; },
+          async setupLocalHost() { calls.push("setup"); return { ok: false }; },
+          async pairLocalHost() { calls.push("pair"); return { ok: false }; },
+          async launchNativeAgent() { calls.push("launch"); return { ok: false }; },
+        },
+      });
+      (window as unknown as { setFixtureHostDirectory(mode: string): void }).setFixtureHostDirectory("mixed");
+    });
+    try {
+      await nav.getByRole("button", { name: /^Settings\b/ }).click();
+      await page.getByRole("heading", { name: "Hosts & devices" }).waitFor();
+      const card = page.locator('[data-slot="local-host-card"]');
+      await card.getByRole("button", { name: "Try again" }).waitFor();
+      assert.match(await card.innerText(), /relay connection/);
+      assert.doesNotMatch(await card.innerText(), /private worker|cloud confirmation/);
+      await page.keyboard.press("Escape");
+      await nav.getByRole("button", { name: "New agent", exact: true }).click();
+      const dialog = page.locator("[data-local-host-setup-dialog]");
+      await dialog.waitFor();
+      assert.doesNotMatch(await dialog.innerText(), /private worker|cloud confirmation|Connect this Mac/);
+      await dialog.getByRole("button", { name: "Try again" }).click();
+      await page.getByRole("heading", { name: "New agent", exact: true }).waitFor();
+      assert.deepEqual(await page.evaluate(() => Reflect.get(window, "hostRetryCalls")), ["resume"]);
+      await page.keyboard.press("Escape");
+    } finally {
+      await page.evaluate(() => {
+        Reflect.deleteProperty(window, "commonswarmDesktop");
+        Reflect.deleteProperty(window, "hostRetryCalls");
+        (window as unknown as { setFixtureHostDirectory(mode: boolean): void }).setFixtureHostDirectory(false);
+      });
+    }
+  });
+
   await t.test("web offers human invitations and never offers external-only agent setup", async () => {
     const nav = page.locator('[data-slot="nav-column"]');
     assert.equal(await nav.getByRole("button", { name: "Add agent", exact: true }).count(), 0);
@@ -1737,7 +1802,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.37",
+            appVersion: "0.3.38",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,

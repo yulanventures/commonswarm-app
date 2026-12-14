@@ -28,7 +28,7 @@ import { confirmHostActiveWithCloud, runAutoEnroll, type RunAutoEnrollOptions } 
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import {
   HOSTING_CHOICE_FILE, dropColdStartClearance, getColdStartClearance, grantColdStartClearance, readHostingChoice,
-  recordHostRevocation,
+  recordHostRevocation, writeHostingChoice,
 } from "../apps/desktop/src/hosting-choice.ts";
 import {
   EmbeddedHostSupervisor,
@@ -928,6 +928,7 @@ function makeFencedStartRig(t: { after(fn: () => unknown): void }, ownerUserId: 
     : seedEnrolledHostState(stateDir, ownerUserId);
   const engineDir = join(root, "engine");
   const brokerGate = join(root, "broker-gate");
+  const failBridge = join(root, "fail-bridge");
   const brokerBootPath = join(root, "broker-boot.json");
   const environmentPath = join(root, "engine-environment.json");
   if (!attachRoot) writeFileSync(environmentPath, JSON.stringify({ environmentId: randomUUID(), orchestrationProtocolVersion: 2 }));
@@ -995,6 +996,12 @@ if (role === "broker") {
   };
   announce();
 } else {
+  const fail = ${JSON.stringify(failBridge)};
+  if (existsSync(fail)) {
+    if (readFileSync(fail, "utf8") === "once") rmSync(fail);
+    process.stderr.write("private child diagnostic: " + bootstrap.bridgeSocketPath);
+    process.exit(1);
+  }
   process.stdout.write(JSON.stringify({ status: "running", role: "bridge", pid: process.pid, relayReady: true }) + "\\n");
   setInterval(() => {}, 10000);
 }
@@ -1063,12 +1070,76 @@ if (role === "broker") {
     policy: createDefaultHostPolicy(),
   }) as never;
   return {
-    root, stateDir, seeded, supervisor, spawned, states, alive, until, getBrokerStatus, brokerBootPath,
+    root, stateDir, seeded, supervisor, spawned, states, alive, until, getBrokerStatus, brokerBootPath, failBridge,
     openBrokerGate: () => writeFileSync(brokerGate, "open"),
   };
 }
 
 const FENCE_OWNER = "11111111-1111-4111-8111-111111111111";
+
+test("a bridge that exits during startup retries once without restarting the broker or engine", async (t) => {
+  const rig = makeFencedStartRig(t, FENCE_OWNER);
+  writeFileSync(rig.failBridge, "once");
+  rig.openBrokerGate();
+  const result = await rig.supervisor.start();
+  assert.equal(result.state, "running");
+  assert.equal(result.relayReady, true);
+  assert.deepEqual(rig.spawned.map(p => p.role), ["engine", "broker", "bridge", "bridge"]);
+  assert.equal(rig.alive(rig.spawned[2]!.pid), false);
+  assert.equal(rig.alive(rig.spawned[3]!.pid), true);
+});
+
+test("repeated bridge startup failure is bounded, actionable and never exposes worker stderr", async (t) => {
+  const rig = makeFencedStartRig(t, FENCE_OWNER);
+  writeFileSync(rig.failBridge, "always");
+  rig.openBrokerGate();
+  const result = await rig.supervisor.start();
+  assert.equal(result.state, "error");
+  assert.equal(result.errorCode, "embedded_bridge_start_failed");
+  assert.doesNotMatch(result.errorMessage ?? "", /private child diagnostic|bridge\.sock|\/tmp\//);
+  assert.deepEqual(rig.spawned.map(p => p.role), ["engine", "broker", "bridge", "bridge"]);
+  assert.ok(rig.spawned.every(p => !rig.alive(p.pid)));
+  assert.equal(rig.supervisor.getVerifiedOwnerSocketPath(), null);
+});
+
+test("a stale account during bridge startup prevents a retry and releases the host", async (t) => {
+  const rig = makeFencedStartRig(t, FENCE_OWNER);
+  writeFileSync(rig.failBridge, "once");
+  rig.openBrokerGate();
+  const result = await rig.supervisor.start({ isCurrent: () => existsSync(rig.failBridge) });
+  assert.equal(result.startFenced, true);
+  assert.deepEqual(rig.spawned.map(p => p.role), ["engine", "broker", "bridge"]);
+  assert.ok(rig.spawned.every(p => !rig.alive(p.pid)));
+});
+
+test("a bridge retry cannot outlive cloud clearance for its host identity", async (t) => {
+  const rig = makeFencedStartRig(t, FENCE_OWNER);
+  writeFileSync(rig.failBridge, "once");
+  rig.openBrokerGate();
+  const starting = rig.supervisor.start();
+  await rig.until("first bridge exit", () => rig.spawned.some(p => p.role === "bridge" && p.child.exitCode === 1));
+  const confirmed = getColdStartClearance(rig.stateDir, "https://api.commonswarm.com");
+  assert.ok(confirmed);
+  dropColdStartClearance(rig.stateDir, confirmed);
+  const result = await starting;
+  assert.equal(result.errorCode, "revocation_unconfirmed");
+  assert.deepEqual(rig.spawned.map(p => p.role), ["engine", "broker", "bridge"]);
+  assert.ok(rig.spawned.every(p => !rig.alive(p.pid)));
+});
+
+test("a bridge retry respects an owner stop recorded during backoff", async (t) => {
+  const rig = makeFencedStartRig(t, FENCE_OWNER);
+  writeFileSync(rig.failBridge, "once");
+  rig.openBrokerGate();
+  const starting = rig.supervisor.start();
+  await rig.until("first bridge exit", () => rig.spawned.some(p => p.role === "bridge" && p.child.exitCode === 1));
+  writeHostingChoice(rig.stateDir, {
+    choice: "stopped_by_owner", ownerUserId: FENCE_OWNER, deviceId: rig.seeded.deviceId, nowMs: Date.now(),
+  });
+  assert.equal((await starting).startFenced, true);
+  assert.deepEqual(rig.spawned.map(p => p.role), ["engine", "broker", "bridge"]);
+  assert.ok(rig.spawned.every(p => !rig.alive(p.pid)));
+});
 
 function fencedAutoEnrollOptions(
   rig: ReturnType<typeof makeFencedStartRig>,

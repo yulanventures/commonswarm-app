@@ -28,7 +28,7 @@ import { formatShortOpaqueId } from "./hosts-settings-model.ts";
 export const MAX_DEBUG_VISIBLE_ENTRIES = 50;
 
 export interface DebugLocalHostTelemetry {
-  readonly state: DesktopLocalHostingState;
+  readonly state: DesktopLocalHostingState | "error" | "starting";
   readonly hostProfile: "embedded" | "hardened" | "external";
   readonly ownedByThisAccount: boolean;
   readonly shortDeviceId: string | null;
@@ -146,7 +146,8 @@ function buildLocalHostTelemetry(
           ? h.pairingMode
           : "manual_sas";
     return {
-      state: h.state,
+      state: h.state === "stopped" && h.hostProfile === "embedded" &&
+        (status.state === "error" || status.state === "starting") ? status.state : h.state,
       hostProfile: h.hostProfile,
       ownedByThisAccount: true,
       shortDeviceId: formatShortOpaqueId(h.deviceId),

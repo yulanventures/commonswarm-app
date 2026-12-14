@@ -14,7 +14,7 @@ import {
   type DiagnosticLogEntry,
 } from "../packages/contracts/src/index.ts";
 import { remoteStockEnvironmentId } from "../packages/contracts/src/stock-scope.ts";
-import type { DesktopLocalHostStatusSnapshot } from "../apps/web/src/agents/desktop-onboarding.ts";
+import { localHostDiagnostic, type DesktopLocalHostStatusSnapshot } from "../apps/web/src/agents/desktop-onboarding.ts";
 import type { DesktopLocalHostingStatus } from "../apps/web/src/desktop-bridge.ts";
 import { buildDebugSettingsView } from "../apps/web/src/company/debug-settings-model.ts";
 import {
@@ -55,7 +55,7 @@ function baseLocalStatus(
     state: hosting.state === "running" ? "running" : "stopped",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.37",
+    appVersion: "0.3.38",
     deviceId: hosting.deviceId,
     deviceGeneration: hosting.deviceGeneration,
     ownerUserId: hosting.ownedByThisAccount ? OWNER : null,
@@ -487,7 +487,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
 
   const poisonedDesktopSnapshot: DesktopDebugLogSnapshot = {
     runtime: "desktop",
-    appVersion: "0.3.37",
+    appVersion: "0.3.38",
     platform: "darwin",
     arch: "arm64",
     entries: [
@@ -540,7 +540,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   });
 
   const serialized = JSON.stringify(viewA);
-  assert.equal(viewA.appVersion, "0.3.37");
+  assert.equal(viewA.appVersion, "0.3.38");
   assert.equal(viewA.keyStatusLabel, "Ready");
   assert.equal(viewA.hosts.length, 1);
   assert.equal(viewA.entries.length, 2);
@@ -615,6 +615,42 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   assert.equal(viewB.hosts.length, 0);
   assert.equal(viewB.localHost, null);
   assert.equal(viewB.keyStatusLabel, "Not checked");
+});
+
+test("an owned bridge startup error offers retry without exposing stderr or asking for setup", () => {
+  const failed = baseLocalStatus({
+    state: "stopped", hostProfile: "embedded", ownedByThisAccount: true, deviceId: DEVICE_A,
+    deviceGeneration: 1, pairingMode: null, pairingModeExplicit: null,
+  }, {
+    state: "error", errorCode: "embedded_bridge_start_failed", errorMessage: "private worker stderr",
+  });
+  const card = presentLocalHostingCard(failed, OWNER)!;
+  assert.equal(card.badgeLabel, "Offline");
+  assert.equal(card.canResume, true);
+  assert.equal(card.canSetup, false);
+  assert.match(card.message ?? "", /relay connection/);
+  assert.equal(localHostDiagnostic(failed), card.message);
+  assert.doesNotMatch(JSON.stringify(card), /private worker|cloud confirmation/);
+  const view = buildDebugSettingsView({
+    scopeKey: "a", isDesktop: true, desktopLogSnapshot: null,
+    localHostStatus: { scopeKey: "a", status: failed },
+    hostDirectory: EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT, remoteEnvironments: [], rendererEntries: [],
+  });
+  assert.equal(view.localHost?.state, "error");
+  assert.doesNotMatch(JSON.stringify(view), /private worker/);
+  const starting = presentLocalHostingCard({ ...failed, state: "starting" }, OWNER)!;
+  assert.equal(starting.badgeLabel, "Starting");
+  assert.equal(starting.canResume, false);
+  for (const state of ["foreign_owner", "revoked", "ambiguous_state"] as const) {
+    const other = { ...failed, hosting: { ...failed.hosting!, state, ownedByThisAccount: false } };
+    assert.equal(presentLocalHostingCard(other, OWNER)?.canResume, false);
+    assert.doesNotMatch(localHostDiagnostic(other) ?? "", /private worker|relay connection/);
+  }
+  const entry = new DiagnosticLogBuffer({ source: "main" }).record({
+    category: "host", action: "embedded_host:error", code: failed.errorCode!,
+  });
+  assert.equal(entry.code, "embedded_bridge_start_failed");
+  assert.match(entry.summary, /relay bridge/);
 });
 
 test("DiagnosticLogBuffer allowlists PR 4 local owner IPC actions and trusted error summaries", () => {
@@ -898,7 +934,7 @@ test("legacy snapshots without hosting require affirmative owner match and redac
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.37",
+    appVersion: "0.3.38",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId: OTHER_OWNER,
@@ -1116,7 +1152,7 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.37",
+    appVersion: "0.3.38",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId,

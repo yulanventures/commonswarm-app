@@ -297,6 +297,8 @@ const TRUSTED_CODE_SUMMARIES: Readonly<Record<string, string>> = Object.freeze({
   session_error: "Local or relay session transport reported an error.",
   session_closed: "Session transport closed unexpectedly.",
   host_error: "Embedded local host runtime reported an error.",
+  embedded_host_start_failed: "The local host could not start.",
+  embedded_bridge_start_failed: "The local relay bridge could not start.",
   seat_access_failed: "Desktop could not update agent seat access.",
   seat_access_signed_out: "Sign in to set up agent seat access.",
   seat_access_account_changed: "The account or workspace changed during seat access setup.",

@@ -461,6 +461,16 @@ export function supportsProjectProviders(bridge: DesktopOnboardingBridgeLike | n
     && typeof bridge.setProjectProvider === "function" && typeof bridge.onProjectProviders === "function");
 }
 
+/** A failed worker on an existing, owned installation needs a retry, never a new pairing. */
+export function localHostStartFailure(status: DesktopLocalHostStatusSnapshot): string | null {
+  const host = status.hosting;
+  if (status.mode !== "embedded" || status.state !== "error" || status.enrollmentRevoked ||
+      host?.hostProfile !== "embedded" || host.state !== "stopped" || !host.ownedByThisAccount) return null;
+  return status.errorCode === "embedded_bridge_start_failed"
+    ? "This Mac couldn't start its relay connection."
+    : "This Mac couldn't start hosting agents.";
+}
+
 export function localHostDiagnostic(status: DesktopLocalHostStatusSnapshot): string | null {
   if (status.hosting) {
     switch (status.hosting.state) {
@@ -471,7 +481,8 @@ export function localHostDiagnostic(status: DesktopLocalHostStatusSnapshot): str
       case "stopped_by_owner":
         return "Hosting is stopped on this Mac.";
       case "stopped":
-        return "Waiting for cloud confirmation before starting.";
+        if (status.state === "starting") return "Starting this Mac…";
+        return localHostStartFailure(status) ?? "Waiting for cloud confirmation before starting.";
       case "revoked":
         return "This Mac was removed from your account.";
       case "foreign_owner":
