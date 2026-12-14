@@ -24,6 +24,7 @@ export const BUILTIN_LOCAL_PROVIDER_IDS = [
   "antigravity",
   "claudeAgent",
   "codex",
+  "cursor",
   "grok",
   "muse",
 ] as const;

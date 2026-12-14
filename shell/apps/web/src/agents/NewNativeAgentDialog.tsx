@@ -20,7 +20,9 @@ import {
   type LaunchNativeAgentResult,
 } from "./desktop-onboarding.ts";
 import {
+  isPrimaryNewAgentProvider,
   NATIVE_ENGINE_PROVIDERS,
+  newAgentAdditionalProviderRows,
   newAgentProviderRows,
   newAgentProviderView,
   readyProviderIds,
@@ -134,6 +136,7 @@ function OpenNewAgentDialog({
   const nameInputId = useId();
   const [name, setName] = useState("");
   const [effort, setEffort] = useState<EffortChoice>("medium");
+  const [moreProviders, setMoreProviders] = useState(false);
   const [more, setMore] = useState(false);
   const [pickedFolder, setPickedFolder] = useState<string | null>(null);
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -150,6 +153,9 @@ function OpenNewAgentDialog({
   const [detected, setDetected] = useState<readonly DetectedLocalProviderInfo[] | null>(null);
   const [provider, setProvider] = useState<string | null>(null);
   const rows = useMemo(() => newAgentProviderRows(
+    view === "checking" ? null : setup.providers, setup.authById, setup.installById,
+  ), [view, setup.providers, setup.authById, setup.installById]);
+  const moreRows = useMemo(() => newAgentAdditionalProviderRows(
     view === "checking" ? null : setup.providers, setup.authById, setup.installById,
   ), [view, setup.providers, setup.authById, setup.installById]);
 
@@ -185,7 +191,13 @@ function OpenNewAgentDialog({
   const fallback = view === "fallback";
   const ready = rows.some((row) => row.instanceId === provider && row.state === "ready");
   const blocked = busy || pickingFolder || (!fallback && (setup.loading || setup.busyId !== null));
-  const inProgress = rows.some((row) => row.state === "installing" || row.state === "signing-in");
+  const activeOptionalInDialog = moreRows.some(
+    (row) => row.instanceId === actionId && (row.state === "installing" || row.state === "signing-in"),
+  );
+  const showMoreProviders = moreProviders || activeOptionalInDialog;
+  const inProgress =
+    rows.some((row) => row.state === "installing" || row.state === "signing-in") ||
+    activeOptionalInDialog;
   const canCreate = Boolean(name.trim() && workspaceId && !busy &&
     (fallback || (ready && !blocked && !inProgress)));
   const alert = error ?? (!fallback && !actionId ? setup.error : null);
@@ -279,6 +291,9 @@ function OpenNewAgentDialog({
           const label = rows.find((row) => row.instanceId === launchProvider)?.label ?? "This provider";
           setError(`${label} isn’t ready.`);
           setActionId(null);
+          if (!isPrimaryNewAgentProvider(launchProvider)) {
+            setMoreProviders(true);
+          }
           await setup.loadProviders(true, launchProvider);
           return;
         }
@@ -347,6 +362,41 @@ function OpenNewAgentDialog({
                     </div>
                   );
                 })}
+              </div>
+            )}
+            {!fallback && moreRows.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  type="button"
+                  className="-ml-2 self-start"
+                  aria-expanded={showMoreProviders}
+                  data-slot="new-agent-add-provider-toggle"
+                  onClick={() => setMoreProviders((prev) => !prev)}
+                >
+                  {showMoreProviders ? <ChevronDownIcon aria-hidden /> : <ChevronRightIcon aria-hidden />} Add provider
+                </Button>
+                {showMoreProviders && (
+                  <div
+                    data-slot="new-agent-more-providers"
+                    className="divide-y divide-hairline rounded-panel border border-control-border bg-raised"
+                  >
+                    {moreRows.map((row) => {
+                      const { instanceId, label } = row;
+                      return (
+                        <div key={instanceId} data-provider={instanceId} className="flex min-h-12 flex-wrap items-center gap-2 px-3 py-2">
+                          <span className="flex shrink-0 items-center gap-2 text-sm font-medium text-ink-body">
+                            {ProviderIcon && <ProviderIcon kind={instanceId} label={label} className="size-4 shrink-0" />}
+                            {label}
+                          </span>
+                          <ProviderSetup row={row} setup={setup} disabled={blocked}
+                            onAction={startSetup} error={actionId === instanceId ? setup.error : null} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>

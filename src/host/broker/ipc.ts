@@ -1268,8 +1268,15 @@ export class BrokerIpcClient {
     };
   }
 
+  isConnected(): boolean {
+    return Boolean(this.socket && !this.socket.destroyed && !this.socket.writableEnded && this.socket.writable);
+  }
+
   async connect(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) return;
+    if (this.isConnected()) return;
+    if (this.socket) {
+      this.close();
+    }
     await new Promise<void>((resolveConnect, rejectConnect) => {
       const sock = createConnection(this.socketPath);
       sock.setEncoding("utf8");
@@ -1289,8 +1296,10 @@ export class BrokerIpcClient {
           }
           this.pending.clear();
           this.socket = null;
+          if (!sock.destroyed) sock.destroy();
           this.onDisconnect?.();
         };
+        sock.on("end", rejectAllPending);
         sock.on("error", rejectAllPending);
         sock.on("close", rejectAllPending);
         resolveConnect();
@@ -1338,7 +1347,7 @@ export class BrokerIpcClient {
   }
 
   async call<TResult = unknown>(method: string, params: Record<string, unknown> = {}): Promise<TResult> {
-    if (!this.socket || this.socket.destroyed) {
+    if (!this.isConnected()) {
       throw new HostBrokerError("ipc_not_connected", "Broker IPC client is not connected.", 503);
     }
     const id = `req-${++this.seq}`;

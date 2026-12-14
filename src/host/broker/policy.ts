@@ -73,6 +73,7 @@ export const DEFAULT_ALLOWED_PROVIDERS: readonly string[] = Object.freeze([
   "antigravity",
   "codex",
   "claudeAgent",
+  "cursor",
   "grok",
   "muse",
 ]);

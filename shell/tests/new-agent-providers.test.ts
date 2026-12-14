@@ -6,6 +6,7 @@ import type {
   LocalProviderSummaryInfo,
 } from "../apps/web/src/agents/desktop-onboarding.ts";
 import {
+  newAgentAdditionalProviderRows,
   newAgentProviderRows,
   newAgentProviderView,
   readyProviderIds,
@@ -194,12 +195,63 @@ test("failed sign-in restores Sign in with fixed text, inactive flows expose no 
   }
 });
 
-test("optional providers never show setup here, even while a flow started elsewhere is running", () => {
+test("optional providers keep setup in Add provider without disappearing mid-flow, and promote when ready", () => {
   const grok = provider("grok");
   const rows = (authById = {}, installById = {}) =>
     newAgentProviderRows([codex, claude, grok], authById, installById).map((r) => r.instanceId);
+  const more = (authById = {}, installById = {}) =>
+    newAgentAdditionalProviderRows([codex, claude, grok], authById, installById);
+
   assert.deepEqual(rows(), ["codex", "claudeAgent", "grok"]);
+  assert.deepEqual(more(), []);
+
+  // While a flow is active, the optional provider stays visible in Add provider instead of vanishing.
   assert.deepEqual(rows({ grok: { ...auth, instanceId: "grok" } }), ["codex", "claudeAgent"]);
+  assert.deepEqual(
+    more({ grok: { ...auth, instanceId: "grok" } }).map((r) => [r.instanceId, r.state, r.action]),
+    [["grok", "signing-in", "Cancel"]],
+  );
   assert.deepEqual(rows({}, { grok: { ...install, instanceId: "grok" } }), ["codex", "claudeAgent"]);
+  assert.deepEqual(
+    more({}, { grok: { ...install, instanceId: "grok" } }).map((r) => [r.instanceId, r.state, r.action]),
+    [["grok", "installing", "Cancel"]],
+  );
+
+  // Once setup completes and the provider is ready, it moves into the main Provider list.
   assert.deepEqual(rows({ grok: { ...auth, instanceId: "grok", phase: "succeeded" } }), ["codex", "claudeAgent", "grok"]);
+  assert.deepEqual(more({ grok: { ...auth, instanceId: "grok", phase: "succeeded" } }), []);
+});
+
+test("disabled, uninstalled, and signed-out optional providers appear in Add provider with setup actions", () => {
+  const antigravity = provider("antigravity", { enabled: false, installed: false });
+  const cursor = provider("cursor", { enabled: false });
+  const legacyGrok = provider("grok", { enabled: false });
+  const muse = provider("muse", { auth: signedOut, status: "warning" });
+
+  // When cursor (Grok Build) is present, disabled legacy grok is not duplicated alongside it.
+  const withCursor = newAgentAdditionalProviderRows([codex, claude, antigravity, cursor, legacyGrok, muse]);
+  assert.deepEqual(
+    withCursor.map((r) => [r.instanceId, r.label, r.state, r.action]),
+    [
+      ["antigravity", "Antigravity", "disabled", "Turn on"],
+      ["cursor", "Grok Build", "disabled", "Turn on"],
+      ["muse", "Muse", "signed_out", "Sign in"],
+    ],
+  );
+
+  // When cursor is absent (e.g. older host policy), grok is still offered in Add provider.
+  const withoutCursor = newAgentAdditionalProviderRows([codex, claude, antigravity, legacyGrok, muse]);
+  assert.deepEqual(
+    withoutCursor.map((r) => [r.instanceId, r.label, r.state, r.action]),
+    [
+      ["antigravity", "Antigravity", "disabled", "Turn on"],
+      ["grok", "Grok", "disabled", "Turn on"],
+      ["muse", "Muse", "signed_out", "Sign in"],
+    ],
+  );
+
+  // Finishing setup on Antigravity promotes it to the main list and selects it automatically.
+  const beforeReady = readyProviderIds(newAgentProviderRows([codex, claude, antigravity]));
+  const afterRows = newAgentProviderRows([codex, claude, provider("antigravity")]);
+  assert.equal(selectNewAgentProvider(afterRows, "codex", beforeReady, "antigravity"), "antigravity");
 });

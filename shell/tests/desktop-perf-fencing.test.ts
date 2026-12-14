@@ -503,6 +503,132 @@ test("pooled UDS sockets strictly fence (socketPath, ownerAuthToken) and close s
   assert.equal(activeSockets.size, 0);
 });
 
+test("pooled UDS sockets do not evict authenticated add_local_binding on concurrent null status, sibling timeout/error, or stale socket drop", async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "cs-uds-race-")));
+  const socketPath = join(dir, "owner.sock");
+  const activeSockets = new Set<NetSocket>();
+  let holdBindingGate: ReturnType<typeof deferred<void>> | null = null;
+  let bindingStartedGate: ReturnType<typeof deferred<void>> | null = null;
+  let dropNextBindingSocket = false;
+  let bindingCalls = 0;
+
+  const server = createNetServer((socket) => {
+    activeSockets.add(socket);
+    socket.on("close", () => activeSockets.delete(socket));
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let idx = buf.indexOf("\n");
+      while (idx !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        idx = buf.indexOf("\n");
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as { id: string; method: string; params?: Record<string, unknown> };
+        const reply = (payload: Record<string, unknown>) => {
+          if (!socket.destroyed) socket.write(`${JSON.stringify({ type: "response", id: req.id, ...payload })}\n`);
+        };
+        if (req.method === "add_local_binding") {
+          bindingCalls += 1;
+          if (dropNextBindingSocket) {
+            dropNextBindingSocket = false;
+            socket.destroy();
+            return;
+          }
+          if (holdBindingGate) {
+            const gate = holdBindingGate;
+            bindingStartedGate?.resolve();
+            void gate.promise.then(() => reply({ ok: true, result: { binding_id: "b-ok" } }));
+            continue;
+          }
+          reply({ ok: true, result: { binding_id: "b-ok" } });
+        } else if (req.method === "slow_read") {
+          // Intentionally never replies so sibling timeout triggers.
+        } else if (req.method === "app_error") {
+          reply({ ok: false, error: { code: "binding_not_found", message: "missing binding", httpStatus: 404 } });
+        } else {
+          reply({ ok: true, result: { ok: true, token: req.params?.owner_auth_token ?? null } });
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  t.after(() => {
+    closePooledOwnerSocket();
+    for (const s of activeSockets) s.destroy();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Concurrent unauthenticated `status` (ownerAuthToken === null) MUST NOT kill in-flight
+  //    authenticated `add_local_binding` on the same owner.sock!
+  holdBindingGate = deferred<void>();
+  bindingStartedGate = deferred<void>();
+  const bindPromise1 = callAuthenticatedOwnerSocket<{ binding_id: string }>(
+    socketPath,
+    "boot-token-1",
+    "add_local_binding",
+    { binding: { binding_id: "b-1" } },
+    5_000,
+  );
+  await bindingStartedGate.promise;
+  const nullStatus = await callAuthenticatedOwnerSocket<{ ok: boolean; token: string | null }>(
+    socketPath,
+    null,
+    "status",
+    {},
+    5_000,
+  );
+  assert.equal(nullStatus.ok, true);
+  assert.equal(nullStatus.token, null);
+  holdBindingGate.resolve();
+  holdBindingGate = null;
+  bindingStartedGate = null;
+  const bindRes1 = await bindPromise1;
+  assert.equal(bindRes1.binding_id, "b-ok");
+
+  // 2. Sibling timeout AND sibling application error on the same (socketPath, bootToken) socket
+  //    MUST retire the socket from future reuse WITHOUT killing an in-flight `add_local_binding`!
+  holdBindingGate = deferred<void>();
+  bindingStartedGate = deferred<void>();
+  const bindPromise2 = callAuthenticatedOwnerSocket<{ binding_id: string }>(
+    socketPath,
+    "boot-token-1",
+    "add_local_binding",
+    { binding: { binding_id: "b-2" } },
+    5_000,
+  );
+  await bindingStartedGate.promise;
+  await assert.rejects(
+    callAuthenticatedOwnerSocket(socketPath, "boot-token-1", "slow_read", {}, 40),
+    /timed out/,
+  );
+  await assert.rejects(
+    callAuthenticatedOwnerSocket(socketPath, "boot-token-1", "app_error", {}, 5_000),
+    /missing binding/,
+  );
+  holdBindingGate.resolve();
+  holdBindingGate = null;
+  bindingStartedGate = null;
+  const bindRes2 = await bindPromise2;
+  assert.equal(bindRes2.binding_id, "b-ok");
+
+  // 3. Stale/dropped socket during `add_local_binding` reconnects cleanly and succeeds without
+  //    surfacing "Broker IPC connection closed.".
+  await callAuthenticatedOwnerSocket(socketPath, "boot-token-1", "status", {}, 5_000);
+  bindingCalls = 0;
+  dropNextBindingSocket = true;
+  const bindRes3 = await callAuthenticatedOwnerSocket<{ binding_id: string }>(
+    socketPath,
+    "boot-token-1",
+    "add_local_binding",
+    { binding: { binding_id: "b-3" } },
+    5_000,
+  );
+  assert.equal(bindRes3.binding_id, "b-ok");
+  assert.equal(bindingCalls, 2, "add_local_binding must transparently retry once on a fresh socket after disconnect");
+});
+
 test("pooledOwnerEngineSessions reuses transport within same boot/lease and closes synchronously on lease abort, token rotation, or destroy", async (t) => {
   const { dir, stateDir } = makeHostStateDir(t);
   let ownerAuthToken = "owner-boot-1";

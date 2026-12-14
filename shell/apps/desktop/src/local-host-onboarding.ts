@@ -94,7 +94,8 @@ export const LOCAL_PROVIDER_CATALOG: readonly LocalProviderCatalogEntry[] = Obje
   Object.freeze({ id: "codex", label: "Codex", engineProvider: "codex", binaries: ["codex"] }),
   Object.freeze({ id: "claude", label: "Claude Code", engineProvider: "claudeAgent", binaries: ["claude"] }),
   Object.freeze({ id: "gemini", label: "Gemini CLI", engineProvider: "gemini", binaries: ["gemini"] }),
-  Object.freeze({ id: "cursor", label: "Cursor", engineProvider: "cursor", binaries: ["cursor-agent", "cursor"] }),
+  Object.freeze({ id: "cursor", label: "Grok Build", engineProvider: "cursor", binaries: ["cursor-agent", "cursor"] }),
+  Object.freeze({ id: "grok", label: "Grok", engineProvider: "grok", binaries: ["grok"] }),
   Object.freeze({ id: "opencode", label: "OpenCode", engineProvider: "opencode", binaries: ["opencode"] }),
   Object.freeze({ id: "fx", label: "fx", engineProvider: "fx", binaries: ["fx"] }),
   Object.freeze({ id: "kiro", label: "Kiro", engineProvider: "kiro", binaries: ["kiro-cli"] }),
@@ -272,8 +273,10 @@ interface PooledOwnerSocketEntry {
   readonly ownerAuthToken: string | null;
   readonly client: BrokerIpcClient;
   readonly connectPromise: Promise<void>;
+  connected: boolean;
   inFlight: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  draining: boolean;
   closed: boolean;
 }
 
@@ -286,7 +289,37 @@ const IDEMPOTENT_OWNER_IPC_METHODS = new Set<string>([
   "list_stock_side_chats",
   "list_bindings",
   "resolve_live_thread_binding",
+  "add_local_binding",
 ]);
+
+function isOwnerIpcDisconnectError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code =
+    "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : "";
+  if (
+    code === "ipc_closed" ||
+    code === "ipc_not_connected" ||
+    code === "EPIPE" ||
+    code === "ECONNRESET" ||
+    code === "ECONNREFUSED" ||
+    code === "ENOENT"
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : "";
+  return /closed|not connected|disconnect|EPIPE|ECONNRESET|ECONNREFUSED|ENOENT/i.test(msg);
+}
+
+function isOwnerIpcAuthError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code =
+    "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : "";
+  return code === "owner_auth_required" || code === "unauthorized" || code === "invalid_owner_auth_token";
+}
 
 function ownerSocketPoolKey(socketPath: string, ownerAuthToken: string | null): string {
   return `${socketPath}\0${ownerAuthToken === null ? "null" : `tok:${ownerAuthToken}`}`;
@@ -303,6 +336,21 @@ function closePooledOwnerSocketEntry(entry: PooledOwnerSocketEntry): void {
   if (entry.closed) return;
   entry.closed = true;
   entry.client.close();
+}
+
+function retirePooledOwnerSocketEntry(entry: PooledOwnerSocketEntry, forceClose: boolean): void {
+  if (pooledOwnerSockets.get(entry.key) === entry) {
+    pooledOwnerSockets.delete(entry.key);
+  }
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  if (forceClose || entry.inFlight <= 0) {
+    closePooledOwnerSocketEntry(entry);
+    return;
+  }
+  entry.draining = true;
 }
 
 export function closePooledOwnerSocket(socketPath?: string): void {
@@ -322,20 +370,32 @@ export function closePooledOwnerSocket(socketPath?: string): void {
 
 function borrowPooledOwnerSocket(socketPath: string, ownerAuthToken: string | null): PooledOwnerSocketEntry {
   const key = ownerSocketPoolKey(socketPath, ownerAuthToken);
-  // On any auth-token change (including null <-> token rotation) for the same socketPath,
-  // immediately close and drop stale sockets bound to that exact socketPath.
-  for (const candidate of [...pooledOwnerSockets.values()]) {
-    if (candidate.socketPath === socketPath && candidate.ownerAuthToken !== ownerAuthToken) {
-      closePooledOwnerSocketEntry(candidate);
+  // On non-null auth-token rotation (e.g. token-A -> token-B after broker restart),
+  // immediately close and drop stale authenticated sockets bound to that exact socketPath.
+  // Unauthenticated (`null`) status probes and active authenticated calls use separate
+  // pool entries and must never evict or close each other mid-flight.
+  if (ownerAuthToken !== null) {
+    for (const candidate of [...pooledOwnerSockets.values()]) {
+      if (
+        candidate.socketPath === socketPath &&
+        candidate.ownerAuthToken !== null &&
+        candidate.ownerAuthToken !== ownerAuthToken
+      ) {
+        closePooledOwnerSocketEntry(candidate);
+      }
     }
   }
   const existing = pooledOwnerSockets.get(key);
-  if (existing && !existing.closed) {
-    if (existing.idleTimer) {
-      clearTimeout(existing.idleTimer);
-      existing.idleTimer = null;
+  if (existing && !existing.closed && !existing.draining) {
+    if (existing.connected && !existing.client.isConnected()) {
+      closePooledOwnerSocketEntry(existing);
+    } else {
+      if (existing.idleTimer) {
+        clearTimeout(existing.idleTimer);
+        existing.idleTimer = null;
+      }
+      return existing;
     }
-    return existing;
   }
   const entry: PooledOwnerSocketEntry = {
     key,
@@ -343,8 +403,10 @@ function borrowPooledOwnerSocket(socketPath: string, ownerAuthToken: string | nu
     ownerAuthToken,
     client: null as unknown as BrokerIpcClient,
     connectPromise: Promise.resolve(),
+    connected: false,
     inFlight: 0,
     idleTimer: null,
+    draining: false,
     closed: false,
   };
   const evict = () => {
@@ -356,10 +418,15 @@ function borrowPooledOwnerSocket(socketPath: string, ownerAuthToken: string | nu
       ? { authField: "owner_auth_token", authToken: ownerAuthToken, onDisconnect: evict }
       : { onDisconnect: evict },
   );
-  const connectPromise = client.connect().catch((err) => {
-    evict();
-    throw err;
-  });
+  const connectPromise = client
+    .connect()
+    .then(() => {
+      entry.connected = true;
+    })
+    .catch((err) => {
+      evict();
+      throw err;
+    });
   Object.assign(entry, { client, connectPromise });
   pooledOwnerSockets.set(key, entry);
   return entry;
@@ -388,7 +455,7 @@ async function callViaPooledOwnerSocket<TResult>(
     void work.catch(() => {});
     const timeout = new Promise<never>((_, rejectTimeout) => {
       timer = setTimeout(() => {
-        closePooledOwnerSocketEntry(entry);
+        retirePooledOwnerSocketEntry(entry, false);
         rejectTimeout(new LocalHostOnboardingError("broker_timeout", `Local broker ${method} timed out.`));
       }, timeoutMs);
       timer.unref?.();
@@ -406,7 +473,8 @@ async function callViaPooledOwnerSocket<TResult>(
     return await Promise.race(abortPromise ? [work, timeout, abortPromise] : [work, timeout]);
   } catch (err) {
     if (!signal?.aborted || entry.closed) {
-      closePooledOwnerSocketEntry(entry);
+      const forceClose = isOwnerIpcDisconnectError(err) || isOwnerIpcAuthError(err);
+      retirePooledOwnerSocketEntry(entry, forceClose);
     }
     throw err;
   } finally {
@@ -415,7 +483,9 @@ async function callViaPooledOwnerSocket<TResult>(
     }
     if (timer) clearTimeout(timer);
     entry.inFlight = Math.max(0, entry.inFlight - 1);
-    if (!entry.closed && entry.inFlight === 0 && pooledOwnerSockets.get(entry.key) === entry) {
+    if (entry.draining && entry.inFlight === 0) {
+      closePooledOwnerSocketEntry(entry);
+    } else if (!entry.closed && entry.inFlight === 0 && pooledOwnerSockets.get(entry.key) === entry) {
       if (entry.idleTimer) clearTimeout(entry.idleTimer);
       entry.idleTimer = setTimeout(() => {
         if (entry.inFlight === 0 && pooledOwnerSockets.get(entry.key) === entry) {
@@ -438,13 +508,15 @@ export async function callAuthenticatedOwnerSocket<TResult>(
   try {
     return await callViaPooledOwnerSocket<TResult>(socketPath, ownerAuthToken, method, params, timeoutMs, signal);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "";
     const retryable =
       !signal?.aborted &&
       IDEMPOTENT_OWNER_IPC_METHODS.has(method) &&
-      /closed|disconnect|EPIPE|ECONNRESET/i.test(msg);
+      isOwnerIpcDisconnectError(err);
     if (!retryable) throw err;
-    closePooledOwnerSocket(socketPath);
+    const existing = pooledOwnerSockets.get(ownerSocketPoolKey(socketPath, ownerAuthToken));
+    if (existing) {
+      closePooledOwnerSocketEntry(existing);
+    }
     return await callViaPooledOwnerSocket<TResult>(socketPath, ownerAuthToken, method, params, timeoutMs, signal);
   }
 }
@@ -2144,12 +2216,22 @@ export async function launchNativeLocalAgent(
   activeNativeLaunchOperations.add(opLockKey);
 
   try {
+    const mapBrokerIpcDisconnect = (err: unknown): never => {
+      if (err instanceof LocalHostOnboardingError) throw err;
+      if (isOwnerIpcDisconnectError(err)) {
+        throw new LocalHostOnboardingError(
+          "local_host_unavailable",
+          "Local host connection was interrupted. Wait a moment and try again, or restart the local host in Settings.",
+        );
+      }
+      throw err;
+    };
     const verifiedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
     if (!verifiedSocket) {
       throw new LocalHostOnboardingError("local_host_unavailable", "Local host is not running.");
     }
     const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
-    const brokerStatus = await brokerIpc.getStatus(verifiedSocket);
+    const brokerStatus = await brokerIpc.getStatus(verifiedSocket).catch(mapBrokerIpcDisconnect);
     options.assertCurrent();
 
     const normalizedUserId = options.userId.toLowerCase();
@@ -2484,7 +2566,7 @@ export async function launchNativeLocalAgent(
         "Verified local host owner socket changed during agent launch; refusing local bind.",
       );
     }
-    const recheckedStatus = await brokerIpc.getStatus(recheckedSocket);
+    const recheckedStatus = await brokerIpc.getStatus(recheckedSocket).catch(mapBrokerIpcDisconnect);
     options.assertCurrent();
     if (
       (recheckedStatus.owner_user_id ?? "").toLowerCase() !== normalizedUserId ||
@@ -2507,20 +2589,22 @@ export async function launchNativeLocalAgent(
       );
     }
     const ownerAuthToken = options.embeddedHost.getOwnerAuthToken();
-    await brokerIpc.addOrUpdateBinding(finalSocket, ownerAuthToken, {
-      binding_id: confirmedBindingId,
-      binding_epoch: bindingEpoch,
-      workspace_id: normalizedWorkspaceId,
-      principal_id: principalId,
-      engine_env_id: "local",
-      engine_project_id: boundProjectId,
-      engine_thread_id: boundThreadId,
-      wake_thread_mode: wakeThreadMode,
-      workspace_root: resolvedCwd,
-      provider: options.provider,
-      inbound_policy: "owner_only",
-      ...(launchedRuntimeMode ? { owner_launch_runtime_mode: launchedRuntimeMode } : {}),
-    });
+    await brokerIpc
+      .addOrUpdateBinding(finalSocket, ownerAuthToken, {
+        binding_id: confirmedBindingId,
+        binding_epoch: bindingEpoch,
+        workspace_id: normalizedWorkspaceId,
+        principal_id: principalId,
+        engine_env_id: "local",
+        engine_project_id: boundProjectId,
+        engine_thread_id: boundThreadId,
+        wake_thread_mode: wakeThreadMode,
+        workspace_root: resolvedCwd,
+        provider: options.provider,
+        inbound_policy: "owner_only",
+        ...(launchedRuntimeMode ? { owner_launch_runtime_mode: launchedRuntimeMode } : {}),
+      })
+      .catch(mapBrokerIpcDisconnect);
     options.assertCurrent();
 
     if (journalDir) {

@@ -2041,7 +2041,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
           state: "running" as const,
           engineBundled: true,
           bundledEngineSha256: "a".repeat(64),
-          appVersion: "0.3.40",
+          appVersion: "0.3.41",
           deviceId: hostId.deviceId,
           deviceGeneration: 1,
           ownerUserId: USER_ID,
@@ -2079,6 +2079,9 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
                 projectSettingsOverrides: opts.projectOff ? { [projectId]: { providerInstances: { codex: { enabled: false } } } } : {},
                 providerInstances: { codex: { enabled: true } },
               } as R;
+            }
+            if (method === "server.updateSettings") {
+              return {} as R;
             }
             if (method === "server.getConfig") {
               await opts.onGetConfig?.();
@@ -3213,5 +3216,102 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
     assert.equal(swapped.launchCalls.length, 0, "a symlinked managed Workspace must never be launched into");
     rmSync(workspace, { force: true });
     writePolicy();
+  }
+
+  // 10. All built-in optional providers (antigravity, cursor/Grok Build, grok, muse) are admitted
+  //     through launchNativeLocalAgent + policy default allowlist + provider readiness.
+  {
+    const optionalProviders = ["antigravity", "cursor", "grok", "muse"] as const;
+    const defaults = createDefaultHostPolicy().allowed_providers;
+    for (const p of optionalProviders) {
+      assert.ok(defaults.includes(p), `default host policy must include ${p}`);
+    }
+    writePrivateBrokerJsonSync(paths.policyPath, {
+      ...createDefaultHostPolicy(),
+      max_runtime_mode: "full-access",
+      allowed_workspace_roots: [projectDir],
+    });
+    for (const providerId of optionalProviders) {
+      const launchCalls: Array<Record<string, unknown>> = [];
+      const brokerBindings: LocalBindingRecord[] = [];
+      const host = makeHarness({
+        dataDir: join(root, `opt-${providerId}`),
+        engineThreads: [],
+        launchCalls,
+        cloudSeats: [],
+        cloudBinds: [],
+        brokerBindings,
+        providers: () => [
+          providerRow({
+            instanceId: providerId as never,
+            driver: providerId as never,
+          }),
+        ],
+      });
+      await host.accounts.commitSignedInSession({
+        accessToken: "tok-a",
+        refreshToken: "ref-a",
+        expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+        user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+      });
+      host.accounts.setActiveWorkspace(WORKSPACE_ID);
+      const snap = host.getAuthStateSnapshot();
+      const res = await host.handleIpc(
+        DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+        { senderFrame: mainFrame } as never,
+        {
+          context: { loginId: snap.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap.viewGeneration },
+          workspaceId: WORKSPACE_ID,
+          name: `Agent ${providerId}`,
+          provider: providerId,
+          cwd: projectDir,
+        },
+      );
+      assert.equal(res.ok, true, `expected ${providerId} launch to succeed: ${JSON.stringify(res)}`);
+      assert.equal(launchCalls.length, 1);
+      assert.equal(brokerBindings.length, 1);
+      assert.equal(brokerBindings[0]?.provider, providerId);
+    }
+    writePolicy();
+  }
+
+  // 11. Unrecoverable broker IPC disconnect during launchNativeLocalAgent surfaces an actionable
+  //     local_host_unavailable error instead of raw "Broker IPC connection closed.".
+  {
+    const dir = makePrivateTempDir("cs-onb-ipc-closed-");
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const res = await assert.rejects(
+      launchNativeLocalAgent({
+        confirmAction: async () => true,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "MrSwarm",
+        provider: "codex",
+        cwd: projectDir,
+        embeddedHost: {
+          stateDir: dir,
+          getVerifiedOwnerSocketPath: () => join(dir, "owner.sock"),
+          getOwnerAuthToken: () => "boot-tok",
+        } as never,
+        transport: {
+          command: async () => ({}),
+          read: async () => ({}),
+        },
+        assertCurrent: () => {},
+        brokerIpc: {
+          getStatus: async () => {
+            throw Object.assign(new Error("Broker IPC connection closed."), { code: "ipc_closed" });
+          },
+          approveControlKey: async () => ({}) as never,
+          addOrUpdateBinding: async () => ({}) as never,
+        },
+      }),
+      (err: unknown) =>
+        err instanceof LocalHostOnboardingError &&
+        err.code === "local_host_unavailable" &&
+        !/Broker IPC connection closed/.test(err.message) &&
+        /interrupted/i.test(err.message),
+    );
+    assert.equal(res, undefined);
   }
 });

@@ -13,9 +13,14 @@ const PROVIDERS = [
   ["codex", "Codex"],
   ["claudeAgent", "Claude Code"],
   ["antigravity", "Antigravity"],
+  ["cursor", "Grok Build"],
   ["grok", "Grok"],
   ["muse", "Muse"],
 ] as const;
+
+export function isPrimaryNewAgentProvider(instanceId: string): boolean {
+  return instanceId === "codex" || instanceId === "claudeAgent";
+}
 
 export const NATIVE_ENGINE_PROVIDERS = new Set<string>(PROVIDERS.map(([id]) => id));
 
@@ -111,6 +116,31 @@ function activeSetup(
   return null;
 }
 
+function buildProviderRow(
+  instanceId: string,
+  label: string,
+  summary: LocalProviderSummaryInfo | undefined,
+  auth: LocalProviderAuthStateInfo | undefined,
+  install: LocalProviderInstallStateInfo | undefined,
+): { readonly row: NewAgentProviderRow; readonly ready: boolean; readonly active: boolean } {
+  // Desktop enforces freshness with a new probe at launch. Still require a valid timestamp here.
+  const readiness = classifyNativeProviderReadiness(summary, instanceId, undefined, Number.NEGATIVE_INFINITY);
+  const active = activeSetup(auth, install);
+  const base = { instanceId, label, summary };
+  if (active && summary) {
+    return { row: { ...base, ...active }, ready: readiness.ready, active: true };
+  }
+  if (readiness.ready) {
+    return { row: { ...base, state: "ready", action: null }, ready: true, active: false };
+  }
+  const failure = auth?.phase === "failed" ? auth.message : install?.phase === "failed" ? install.message : null;
+  return {
+    row: { ...base, state: readiness.reason, ...setupPrompt(readiness.reason, summary), failure },
+    ready: false,
+    active: false,
+  };
+}
+
 export function newAgentProviderRows(
   summaries: readonly LocalProviderSummaryInfo[] | null,
   authById: Readonly<Record<string, LocalProviderAuthStateInfo>> = {},
@@ -118,27 +148,43 @@ export function newAgentProviderRows(
 ): NewAgentProviderRow[] {
   const rows: NewAgentProviderRow[] = [];
   for (const [instanceId, label] of PROVIDERS) {
-    const primary = instanceId === "codex" || instanceId === "claudeAgent";
+    const primary = isPrimaryNewAgentProvider(instanceId);
     if (!summaries) {
       if (primary) rows.push({ instanceId, label, state: "checking", action: null, status: "Checking…" });
       continue;
     }
     const summary = summaries.find((candidate) => candidate.instanceId === instanceId);
-    // Desktop enforces freshness with a new probe at launch. Still require a valid timestamp here.
-    const readiness = classifyNativeProviderReadiness(summary, instanceId, undefined, Number.NEGATIVE_INFINITY);
-    const auth = authById[instanceId];
-    const install = installById[instanceId];
-    const active = activeSetup(auth, install);
-    if (!primary && (!readiness.ready || active)) continue;
-    const base = { instanceId, label, summary };
-    if (active && summary) {
-      rows.push({ ...base, ...active });
-    } else if (readiness.ready) {
-      rows.push({ ...base, state: "ready", action: null });
-    } else {
-      const failure = auth?.phase === "failed" ? auth.message : install?.phase === "failed" ? install.message : null;
-      rows.push({ ...base, state: readiness.reason, ...setupPrompt(readiness.reason, summary), failure });
-    }
+    const built = buildProviderRow(instanceId, label, summary, authById[instanceId], installById[instanceId]);
+    if (!primary && (!built.ready || built.active)) continue;
+    rows.push(built.row);
+  }
+  return rows;
+}
+
+/**
+ * Optional local providers offered by the host that are not yet ready in the primary list
+ * (e.g. disabled by default, not installed, signed out, or mid-setup). Shown behind the
+ * dialog's "Add provider" toggle so they are never invisibly dropped.
+ */
+export function newAgentAdditionalProviderRows(
+  summaries: readonly LocalProviderSummaryInfo[] | null,
+  authById: Readonly<Record<string, LocalProviderAuthStateInfo>> = {},
+  installById: Readonly<Record<string, LocalProviderInstallStateInfo>> = {},
+): NewAgentProviderRow[] {
+  if (!summaries) return [];
+  const hasCursor = summaries.some((candidate) => candidate.instanceId === "cursor");
+  const rows: NewAgentProviderRow[] = [];
+  for (const [instanceId, label] of PROVIDERS) {
+    if (isPrimaryNewAgentProvider(instanceId)) continue;
+    const summary = summaries.find((candidate) => candidate.instanceId === instanceId);
+    if (!summary) continue;
+    const built = buildProviderRow(instanceId, label, summary, authById[instanceId], installById[instanceId]);
+    // Ready (and idle) optional providers already live in the main Provider radio group.
+    if (built.ready && !built.active) continue;
+    // The pinned engine replaces legacy ACP `grok` with `cursor` ("Grok Build"). Avoid showing
+    // a duplicate disabled legacy row alongside Grok Build unless it is actively setting up.
+    if (instanceId === "grok" && hasCursor && !built.active) continue;
+    rows.push(built.row);
   }
   return rows;
 }

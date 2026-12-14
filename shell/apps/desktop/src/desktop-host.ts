@@ -5969,7 +5969,7 @@ export class DesktopHost {
                           );
                         }
 
-                        const label = LOCAL_PROVIDER_CATALOG.find((entry) => entry.engineProvider === input.provider)!.label;
+                        const label = LOCAL_PROVIDER_CATALOG.find((entry) => entry.engineProvider === input.provider)?.label ?? input.provider;
                         const probeStartedAtMs = this.nowMs();
                         let config: { providers?: unknown };
                         try {
