@@ -735,11 +735,33 @@ test("generated stock router renders company pages and discards view state on wo
   });
 
   await t.test("shared message rendering bounds untrusted markup, URLs and scoped actions", async () => {
-    const setMessage = async (body: string, scope: "current" | "foreign" = "current", privateChannel: boolean | "general" = false) =>
-      page.evaluate(({ body, scope, privateChannel }) => {
-        (window as unknown as { setChannelMessage: (text: string, scope: string, privateChannel: boolean | "general") => void })
-          .setChannelMessage(body, scope, privateChannel);
-      }, { body, scope, privateChannel });
+    const setMessage = async (
+      body: string,
+      scope: "current" | "foreign" = "current",
+      privateChannel: boolean | "general" = false,
+      budget: "available" | "exhausted" = "available",
+    ) =>
+      page.evaluate(({ body, scope, privateChannel, budget }) => {
+        // The renderer and parser intentionally fall back to inert text after 100 ms.
+        // Control elapsed time only inside the fixture's synchronous React commit,
+        // so runner load cannot decide which branch the assertions exercise.
+        const previous = Object.getOwnPropertyDescriptor(performance, "now");
+        let current = performance.now();
+        Object.defineProperty(performance, "now", {
+          configurable: true,
+          value() {
+            if (budget === "exhausted") current += 101;
+            return current;
+          },
+        });
+        try {
+          (window as unknown as { setChannelMessage: (text: string, scope: string, privateChannel: boolean | "general") => void })
+            .setChannelMessage(body, scope, privateChannel);
+        } finally {
+          if (previous) Object.defineProperty(performance, "now", previous);
+          else Reflect.deleteProperty(performance, "now");
+        }
+      }, { body, scope, privateChannel, budget });
     await page.evaluate(() => (window as unknown as { installExternalBridge: () => void }).installExternalBridge());
     const launches = () => page.evaluate(() => (window as unknown as { fixtureLaunches: string[] }).fixtureLaunches);
     const prose = "@Builder @Reviewer @Ops @Remote [[launch-plan]]";
@@ -760,10 +782,17 @@ test("generated stock router renders company pages and discards view state on wo
       '$x^2$',
     ].join("\n\n");
     const message = page.locator('[data-slot="message-body"]').filter({ hasText: "@Remote" });
+    const unsafe = message.locator("script, iframe, img, form, object, embed, math, [id^=raw-], [name], [onerror], [onfocus], [src], [srcset]");
+    await setMessage(markdown, "current", false, "exhausted");
+    assert.ok((await message.textContent())?.includes("[outside](https://outside.test/safe)"));
+    assert.equal(await message.locator("a, button").count(), 0);
+    assert.equal(await unsafe.count(), 0);
+    assert.deepEqual(await launches(), []);
+
     for (const partial of [prose + "\n\n![remote](https://outside.test/image.png", markdown.slice(0, markdown.indexOf("onerror") + 6), markdown]) {
       await setMessage(partial);
       await message.waitFor();
-      assert.equal(await message.locator("script, iframe, img, form, object, embed, math, [id^=raw-], [name], [onerror], [onfocus], [src], [srcset]").count(), 0);
+      assert.equal(await unsafe.count(), 0);
       assert.deepEqual(await launches(), []);
     }
     assert.deepEqual(await message.locator("a").evaluateAll((anchors) => anchors.map((a) =>
