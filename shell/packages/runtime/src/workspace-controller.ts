@@ -151,9 +151,6 @@ import {
   type HistoryCursor,
   type PostPlace,
 } from "./chat-wire.ts";
-import { accountAgentFromRow, addableAccountAgents, isLiveInWorkspace, type AccountAgent } from "../../../../src/protocol/account-agents.ts";
-import { addAgentCommand } from "./agent-add.ts";
-import { joinAttemptMatch } from "../../../../src/protocol/agent-join-match.ts";
 import type { HouseholdContentRole } from "../../../../src/protocol/household-object-policy.ts";
 import { listsAccessAnswer, listsAccessCommand } from "./lists-access.ts";
 import { removalCommand, removalScopeFrom, type AgentRemovalScope } from "./agent-removal.ts";
@@ -173,29 +170,6 @@ function assertAcceptedCommandReceipt(body: unknown, label: string): void {
   if (!record || record.status !== "accepted" || record.ok !== true) {
     throw new TypeError(`The ${label} answer was not one this app can read.`);
   }
-}
-
-/** The lists a workspace loads beside its channels. */
-/** One opening of "add an agent", bound to the context it was opened in (`beginAgentAdd`). */
-export interface AgentAddQuestion {
-  /** Still the account, the view and the workspace it was opened in. */
-  isCurrent(): boolean;
-  /**
-   * The person's own agents that could be added to this workspace. Rejects when that cannot be
-   * known (the read failed, or the workspace's organization is not known): never an empty list
-   * in its place.
-   */
-  list(): Promise<readonly AccountAgent[]>;
-  /** Add one. For one agent, the same opening sends the same request id every time. */
-  add(principalId: string): Promise<void>;
-  /**
-   * Whether the directory shows this agent as a live member of this workspace now. `not_member`
-   * only when a row shows it out (the agent itself removed, or its place here marked removed);
-   * `unknown` when there is no row or no entry for this workspace. Used after an add whose
-   * answer nobody could read: only `member` means it is here. Rejects when the directory cannot
-   * be read.
-   */
-  membership(principalId: string): Promise<"member" | "not_member" | "unknown">;
 }
 
 /**
@@ -218,28 +192,6 @@ export interface ListsAccessQuestion {
    * it cannot be read.
    */
   readBack(): Promise<"confirmed" | "not_confirmed">;
-}
-
-/**
- * One watch for an agent the person is connecting from its own app (`beginAgentConnect`), bound
- * to the context it was opened in. Nothing is sent: the agent joins by itself, and this reads
- * the person's own agents in the workspace to notice it.
- */
-export interface AgentConnectQuestion {
-  /** Still the account, the view and the workspace it was opened in. */
-  isCurrent(): boolean;
-  /**
-   * Read the person's own agents here and remember the ones that are live now. A join is an
-   * agent that is not among them. Rejects when they cannot be read: then nothing is being
-   * watched, and `joined` rejects too. A failed read is never "none were here".
-   */
-  begin(): Promise<void>;
-  /**
-   * The agent that has joined since `begin`: the person's own, connected through an app, live
-   * now and not live then, and named as typed when a name was typed. Null when there is none
-   * yet. Rejects when the read fails, or when `begin` has not succeeded.
-   */
-  joined(name: string): Promise<AgentSeatRecord | null>;
 }
 
 /** One opened removal question, bound to the context it was opened in (`beginAgentRemoval`). */
@@ -409,6 +361,7 @@ interface PersistedMemberMetadata {
 }
 
 interface PersistedAgentSeatMetadata {
+  readonly isThreadAgent?: boolean;
   readonly principalId: string;
   readonly name: string;
   readonly ownerUserId: string;
@@ -495,6 +448,9 @@ const PERSISTED_AGENT_SEAT_KEYS = new Set<string>([
   "transport",
   "model",
 ]);
+
+// Older snapshots omit this display flag. Accept either exact shape, never host or thread details.
+const PERSISTED_THREAD_AGENT_KEYS = new Set([...PERSISTED_AGENT_SEAT_KEYS, "isThreadAgent"]);
 
 const PERSISTED_ACTIVE_CHANNEL_KEYS = new Set<string>(["kind", "channelId"]);
 const PERSISTED_ACTIVE_CONVERSATION_KEYS = new Set<string>(["kind", "conversationId"]);
@@ -615,7 +571,9 @@ function parsePersistedMemberMetadata(raw: unknown): WorkspaceMemberRecord | nul
 }
 
 function parsePersistedAgentSeatMetadata(raw: unknown): AgentSeatRecord | null {
-  if (!isPlainObjectWithExactKeys(raw, PERSISTED_AGENT_SEAT_KEYS)) return null;
+  if (!isPlainObjectWithExactKeys(raw, PERSISTED_AGENT_SEAT_KEYS) &&
+      !isPlainObjectWithExactKeys(raw, PERSISTED_THREAD_AGENT_KEYS)) return null;
+  if ("isThreadAgent" in raw && (raw.transport !== "local" || typeof raw.isThreadAgent !== "boolean")) return null;
   if (
     !isNonEmptyString(raw.principalId) ||
     typeof raw.name !== "string" ||
@@ -631,6 +589,7 @@ function parsePersistedAgentSeatMetadata(raw: unknown): AgentSeatRecord | null {
     name: raw.name,
     ownerUserId: raw.ownerUserId,
     turnOnly: raw.turnOnly,
+    ...(typeof raw.isThreadAgent === "boolean" ? { isThreadAgent: raw.isThreadAgent } : {}),
     transport: raw.transport,
     model: raw.model,
   };
@@ -970,6 +929,7 @@ function normalizeAgentSeat(raw: unknown): { readonly seat: AgentSeatRecord; rea
       ownerUserId: asString(r.owner_user_id),
       transport: r.transport === "hosted_mcp" ? "hosted_mcp" : "local",
       ...(r.transport === "local" && typeof r.turn_only === "boolean" ? { turnOnly: r.turn_only } : {}),
+      ...(r.transport === "local" && typeof r.is_thread_agent === "boolean" ? { isThreadAgent: r.is_thread_agent } : {}),
       model: asNullableString(r.model ?? r.declared_model),
     },
     removed: asNullableString(r.revoked_at) !== null,
@@ -1553,6 +1513,8 @@ export class WorkspaceController {
       name: seat.name,
       ownerUserId: seat.ownerUserId,
       turnOnly: Boolean(seat.turnOnly),
+      ...(seat.transport === "local" && typeof seat.isThreadAgent === "boolean"
+        ? { isThreadAgent: seat.isThreadAgent } : {}),
       transport: seat.transport === "hosted_mcp" ? "hosted_mcp" : "local",
       model: typeof seat.model === "string" ? seat.model : null,
     }));
@@ -2184,11 +2146,14 @@ export class WorkspaceController {
   async bootstrapInitialWorkspace(
     options: {
       readonly preferredWorkspaceId?: string | null;
+      /** A saved preference must match live membership before it can select a workspace. */
+      readonly workspaceHint?: string | null;
       readonly preferredFeed?: ActiveFeedTarget | null;
       readonly preferredSection?: ShellWorkspaceSection | null;
     } = {},
   ): Promise<void> {
     const preferredWs = options.preferredWorkspaceId ?? this.state.activeWorkspaceId ?? null;
+    const requestedWs = preferredWs ?? options.workspaceHint;
     const initialPinned = this.requirePinned();
     if (preferredWs && !this.state.listsLoaded && this.readWorkspaceSnapshot(initialPinned, preferredWs)) {
       await Promise.all([
@@ -2226,7 +2191,7 @@ export class WorkspaceController {
           {
             resource: "workspace_bootstrap",
             payload: {
-              ...(preferredWs ? { workspace_id: preferredWs } : {}),
+              ...(requestedWs ? { workspace_id: requestedWs } : {}),
               ...(preferredConvId ? { conversation_id: preferredConvId } : {}),
               limit: 50,
             },
@@ -2461,7 +2426,7 @@ export class WorkspaceController {
 
     await this.loadAccountOverview();
     const fallbackWs =
-      (preferredWs && this.state.workspaces.find((w) => w.workspaceId.toLowerCase() === preferredWs.toLowerCase())?.workspaceId) ??
+      (requestedWs && this.state.workspaces.find((w) => w.workspaceId.toLowerCase() === requestedWs.toLowerCase())?.workspaceId) ??
       this.state.workspaces[0]?.workspaceId ??
       null;
     if (fallbackWs) {
@@ -2826,6 +2791,21 @@ export class WorkspaceController {
     }
   }
 
+  // A cached workspace can already be on screen while the new roster is
+  // loading. Track those actual reads, including explicit and realtime refreshes.
+  private readonly pendingDirectories = new Map<Promise<unknown>, PinnedAccountContext>();
+
+  async waitForDirectoryReads(pinned: PinnedAccountContext, signal?: AbortSignal): Promise<void> {
+    while (!signal?.aborted && pinned.isCurrent(pinned.workspaceId)) {
+      const pending = [...this.pendingDirectories]
+        .filter(([, owner]) => owner.loginId === pinned.loginId && owner.userId === pinned.userId &&
+          owner.workspaceId === pinned.workspaceId && owner.viewGeneration === pinned.viewGeneration)
+        .map(([read]) => read);
+      if (!pending.length) return;
+      await Promise.allSettled(pending);
+    }
+  }
+
   /** One of the lists a workspace loads beside its channels, read and mapped. */
   private async readList(
     list: WorkspaceListName,
@@ -2835,29 +2815,34 @@ export class WorkspaceController {
     options?: { readonly bypassSingleFlight?: boolean; readonly expectedSeq?: number | undefined },
   ): Promise<Partial<WorkspaceControllerState>> {
     const readOpts = options?.bypassSingleFlight ? { bypassSingleFlight: true } : undefined;
-    if (list === "members") {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "members", workspaceId }, signal, readOpts);
-      const members = asArray(res.members ?? res.items).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null);
-      if (
-        pinned.isCurrent(workspaceId) &&
-        (options?.expectedSeq === undefined || options.expectedSeq === this.membersRefreshSeq)
-      ) {
-        this.memberNames.clear();
-        for (const member of members) this.memberNames.set(member.userId, member.displayName);
+    if (list === "members" || list === "roster") {
+      const read = this.connection.read<Record<string, unknown>>(pinned, { resource: list, workspaceId }, signal, readOpts);
+      this.pendingDirectories.set(read, pinned);
+      try {
+        const res = await read;
+        if (list === "members") {
+          const members = asArray(res.members ?? res.items).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null);
+          if (
+            pinned.isCurrent(workspaceId) &&
+            (options?.expectedSeq === undefined || options.expectedSeq === this.membersRefreshSeq)
+          ) {
+            this.memberNames.clear();
+            for (const member of members) this.memberNames.set(member.userId, member.displayName);
+          }
+          return { members };
+        }
+        const everyAgent = asArray(res.agents ?? res.roster ?? res.items).map(normalizeAgentSeat).filter((x) => x !== null);
+        // A removed agent is off the roster, but its old messages still carry its name.
+        if (
+          pinned.isCurrent(workspaceId) &&
+          (options?.expectedSeq === undefined || options.expectedSeq === this.rosterRefreshSeq)
+        ) {
+          this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
+        }
+        return { roster: everyAgent.filter((agent) => !agent.removed).map((agent) => agent.seat) };
+      } finally {
+        this.pendingDirectories.delete(read);
       }
-      return { members };
-    }
-    if (list === "roster") {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId }, signal, readOpts);
-      const everyAgent = asArray(res.agents ?? res.roster ?? res.items).map(normalizeAgentSeat).filter((x) => x !== null);
-      // A removed agent is off the roster, but its old messages still carry its name.
-      if (
-        pinned.isCurrent(workspaceId) &&
-        (options?.expectedSeq === undefined || options.expectedSeq === this.rosterRefreshSeq)
-      ) {
-        this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
-      }
-      return { roster: everyAgent.filter((agent) => !agent.removed).map((agent) => agent.seat) };
     }
     if (list === "todos") {
       const res = await this.connection.read<Record<string, unknown>>(
@@ -3744,6 +3729,8 @@ export class WorkspaceController {
    */
   async postSignal(input: {
     body: string;
+    /** The thread identities offered by this composer at send time. Never part of the wire body. */
+    threadAgentIds?: ReadonlySet<string>;
     parentSignalId?: string | null;
     inReplyToId?: string | null;
     broadcastToChannel?: boolean;
@@ -3794,9 +3781,23 @@ export class WorkspaceController {
       if (!currentChannel || currentChannel.isPrivate !== channel.isPrivate) {
         return { ok: false, reason: "Channel access changed. Review your mentions." };
       }
-      return channelMentions({
+      const resolved = channelMentions({
         channel: currentChannel, channelMembers, members: this.state.members, agents: this.state.roster, viewerUserId: pinned.userId,
       }).resolve(body);
+      // Resolve against the entire roster first. Removing hidden names from the parser
+      // could address a shorter namesake. A refresh must not redirect to an unbound agent.
+      if (!resolved.ok) return resolved;
+      for (const target of resolved.mentions) {
+        if (target.kind !== "agent") continue;
+        const id = target.id.toLowerCase();
+        const agent = this.state.roster.find((row) => row.principalId.toLowerCase() === id);
+        // A mobile keyboard can type an address without opening a picker.
+        if (agent?.transport !== "local" || agent.isThreadAgent === false ||
+            (input.threadAgentIds && !input.threadAgentIds.has(id))) {
+          return { ok: false, reason: MENTION_UNAVAILABLE };
+        }
+      }
+      return resolved;
     };
     const key = channel?.channelId.toLowerCase() ?? "";
     const initial = channel && !channel.isGeneral && !this.state.channelMembersLoaded[key]
@@ -4648,60 +4649,6 @@ export class WorkspaceController {
   }
 
   /**
-   * Opens (or creates) a canonical 1:1 direct message conversation with an active workspace
-   * agent, refreshes the conversation list, and selects it as the active feed.
-   */
-  async openAgentDirectMessage(principalId: string): Promise<string | null> {
-    const workspaceId = this.state.activeWorkspaceId;
-    const normalized = principalId.trim().toLowerCase();
-    if (!workspaceId || !normalized) return null;
-    const existing = this.state.conversations.find(
-      (c) => c.kind === "dm" && c.peerAgentId?.toLowerCase() === normalized,
-    );
-    if (existing) {
-      this.setSection("channels");
-      await this.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
-      return existing.conversationId;
-    }
-    const pinned = this.requirePinned(workspaceId);
-    const navSeq = ++this.navigationSeq;
-    const result = await this.connection.command<Record<string, unknown>>(pinned, {
-      commandId: this.generateId(),
-      workspaceId,
-      command: {
-        kind: "conversation_open",
-        members: [{ kind: "agent", id: normalized }],
-      },
-    });
-    if (!pinned.isCurrent(workspaceId)) return null;
-    const convObj =
-      result.conversation && typeof result.conversation === "object" && !Array.isArray(result.conversation)
-        ? (result.conversation as Record<string, unknown>)
-        : null;
-    let conversationId =
-      typeof convObj?.conversation_id === "string" && convObj.conversation_id.trim()
-        ? convObj.conversation_id.trim().toLowerCase()
-        : null;
-    const res = await this.connection.read<Record<string, unknown>>(pinned, {
-      resource: "conversations",
-      workspaceId,
-      payload: conversationsRequest(),
-    });
-    if (!pinned.isCurrent(workspaceId)) return null;
-    const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
-    this.patch({ channels: this.preserveChannelMetadata(channels), conversations });
-    if (!conversationId) {
-      conversationId =
-        conversations.find((c) => c.kind === "dm" && c.peerAgentId?.toLowerCase() === normalized)?.conversationId ??
-        null;
-    }
-    if (!conversationId || navSeq !== this.navigationSeq) return null;
-    this.setSection("channels");
-    await this.selectFeed({ kind: "conversation", conversationId });
-    return conversationId;
-  }
-
-  /**
    * Opens (or creates) a canonical 1:1 direct message conversation with an active human
    * workspace member, refreshes the conversation list, and selects it as the active feed.
    */
@@ -5360,92 +5307,6 @@ export class WorkspaceController {
           if (error instanceof HouseholdRefusedError) return "not_confirmed";
           throw error;
         }
-      },
-    };
-  }
-
-  /**
-   * Watch for an agent the person connects from its own app, in the open workspace.
-   *
-   * Bound, as add and remove are, to the pinned context taken here. The person's own agents are
-   * read fresh through that pin, filtered by owner on the server so a row cap cannot hide the
-   * new one, and never taken from the page's list: what was "there before" is the proof of what
-   * is new, so it has to be a read this watch made itself.
-   */
-  beginAgentConnect(): AgentConnectQuestion {
-    const workspaceId = this.state.activeWorkspaceId;
-    if (!workspaceId) throw new StaleContextError("No open workspace.");
-    const pinned = this.requirePinned(workspaceId);
-    const ownerUserId = pinned.userId;
-    /** The person's own agents that are live in this workspace now. Not a list is a failed read. */
-    const readMine = async (): Promise<AgentSeatRecord[]> => {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId, payload: { ownerUserId } });
-      if (!Array.isArray(res.agents)) throw new Error("The roster did not answer with a list.");
-      return res.agents
-        .map(normalizeAgentSeat)
-        .filter((row): row is NonNullable<ReturnType<typeof normalizeAgentSeat>> => row !== null && !row.removed)
-        .map((row) => row.seat);
-    };
-    let known: ReadonlySet<string> | null = null;
-    return {
-      isCurrent: () => pinned.isCurrent(workspaceId),
-      begin: async () => {
-        known = null;
-        known = new Set((await readMine()).map((agent) => agent.principalId));
-      },
-      joined: async (name) => {
-        if (known === null) throw new Error("This watch has not read the agents that were here when it began.");
-        return joinAttemptMatch(await readMine(), { ownerUserId, known, name });
-      },
-    };
-  }
-
-  /**
-   * Open "add an agent" for the open workspace.
-   *
-   * Bound, as a removal question is, to the pinned context taken here: the account, the view
-   * and the workspace. The list is read and every add is sent with that one pin, so after a
-   * switch of account or workspace nothing is read and nothing is sent. Each agent has one
-   * request id for the life of this opening: the server writes a second event for a repeated
-   * add under a new id.
-   */
-  beginAgentAdd(): AgentAddQuestion {
-    const workspaceId = this.state.activeWorkspaceId;
-    if (!workspaceId) throw new StaleContextError("No open workspace.");
-    const pinned = this.requirePinned(workspaceId);
-    const commandIds = new Map<string, string>();
-    /** The person's own agents, read with this opening's pin. Not a list is a failed read. */
-    const readDirectory = async (): Promise<AccountAgent[]> => {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "account_agents" });
-      if (!Array.isArray(res.agents)) throw new Error("The account directory did not answer with a list.");
-      return res.agents.map(accountAgentFromRow).filter((agent): agent is AccountAgent => agent !== null);
-    };
-    return {
-      isCurrent: () => pinned.isCurrent(workspaceId),
-      membership: async (principalId) => {
-        const row = (await readDirectory()).find((agent) => agent.id.toLowerCase() === principalId.toLowerCase());
-        // No row is not "not a member": the answer may simply not hold it.
-        if (!row) return "unknown";
-        if (isLiveInWorkspace(row, workspaceId)) return "member";
-        // "Not here" is an answer only when a row shows it: the agent itself removed, or its
-        // place in this workspace marked removed. No entry for this workspace proves nothing:
-        // the view lists an agent's places only in workspaces the reader is a member of.
-        const shownOut = row.revokedAt !== null || row.workspaces.some((place) => place.id === workspaceId && place.revokedAt !== null);
-        return shownOut ? "not_member" : "unknown";
-      },
-      list: async () => {
-        // The filter needs the workspace's organization, which comes with the workspace list.
-        // It is looked up at each read, so a list that arrives later lets a retry succeed.
-        // Without it nothing can be filtered. That is not "none can be added".
-        const orgId = this.state.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.orgId ?? null;
-        if (!orgId) throw new Error("This workspace's organization is not known, so its addable agents cannot be worked out.");
-        // In name order: the view itself has none that a person would read.
-        return addableAccountAgents(await readDirectory(), workspaceId, orgId).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id));
-      },
-      add: async (principalId) => {
-        const commandId = commandIds.get(principalId) ?? this.generateId();
-        commandIds.set(principalId, commandId);
-        await this.connection.command(pinned, { commandId, workspaceId, command: addAgentCommand(principalId) });
       },
     };
   }

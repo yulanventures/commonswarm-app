@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { StockRelayConnection, StockRelayUnsupportedBindingError } from "../packages/session-client/src/stock-relay.ts";
 import {
   CONNECTING_POLL_DELAY,
   HIDDEN_POLL_DELAY,
@@ -8,6 +9,7 @@ import {
   TRANSIENT_ERROR_MAX_DELAY,
   getRemoteStockHostUpdateTarget,
   hasLiveRemoteConnection,
+  isChannelWakeOnlyEnvironment,
   isRemoteStockCurrent,
   nextStockDirectoryPollDelayMs,
   observeRemoteStock,
@@ -110,6 +112,21 @@ test("stock registrations follow paired host ownership, real heartbeat age, and 
   assert.equal(remoteStockEnvironments()[0]?.presence, "offline");
   assert.equal(remoteStockEnvironments()[0]?.marker, beforeCloseMarker);
   assert.equal(remoteStockEnvironments()[0]?.cacheEpoch, beforeCloseCacheEpoch + 1);
+  assert.equal(isChannelWakeOnlyEnvironment(openedEnv.id), false, "ordinary failures are retryable");
+
+  // A remote host may only reveal this policy when the client attempts to register.
+  t.mock.method(StockRelayConnection.prototype, "connect", async () => {
+    throw new StockRelayUnsupportedBindingError("channel_wake_only");
+  });
+  await assert.rejects(openRemoteStock(openedEnv).registration, StockRelayUnsupportedBindingError);
+  assert.equal(isChannelWakeOnlyEnvironment(openedEnv.id), true);
+  assert.deepEqual(remoteStockEnvironments(), []);
+  updateRemoteStock(b, [other]);
+  assert.equal(isChannelWakeOnlyEnvironment(openedEnv.id), true);
+  assert.deepEqual(remoteStockEnvironments(), []);
+  login = "account-a";
+  assert.equal(isChannelWakeOnlyEnvironment(openedEnv.id), false);
+  login = "account-b";
 
   // Rotating controlKeyEpoch is a real authority/key change: rotates marker and resets cacheEpoch.
   updateRemoteStock(b, [{
@@ -118,6 +135,7 @@ test("stock registrations follow paired host ownership, real heartbeat age, and 
   }]);
   assert.notEqual(remoteStockEnvironments()[0]?.marker, beforeCloseMarker);
   assert.equal(remoteStockEnvironments()[0]?.cacheEpoch, 0);
+  assert.equal(isChannelWakeOnlyEnvironment(openedEnv.id), false);
 });
 
 test("multiple bound agents on the same remote host all register independently", (t) => {

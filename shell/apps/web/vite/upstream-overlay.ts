@@ -160,11 +160,18 @@ function scopedStockSource(file: string, source: string): string {
   if (file === "packages/client-runtime/src/state/assets.ts") {
     replace("    return new URL(relativeUrl, httpBaseUrl).toString();", `    const scoped = scopedStockAssetUrl(httpBaseUrl, relativeUrl);
     return scoped === undefined ? new URL(relativeUrl, httpBaseUrl).toString() : scoped;`);
-    source = 'import { scopedStockAssetUrl } from "~/lib/stock-remote";\n' + source;
+    source = 'import { scopedStockAssetUrl } from "~/lib/stock-ipc";\n' + source;
   }
   if (file === "localApi.ts") {
     replace('        if (window.desktopBridge) {\n          return window.desktopBridge.getClientSettings();\n        }\n', "");
     replace('        if (window.desktopBridge) {\n          return window.desktopBridge.setClientSettings(settings);\n        }\n', "");
+  }
+  if (file === "components/CommandPalette.tsx") {
+    // The dialog is a lazy sibling of the composer. Use its existing handle.
+    replace(
+      "  const composerHandleRef = useRef<ChatComposerHandle | null>(null);",
+      "  const localHandle = useRef<ChatComposerHandle | null>(null);\n  const composerHandleRef = useComposerHandleContext() ?? localHandle;",
+    );
   }
   if (file === "routes/__root.tsx") {
     replace(
@@ -173,8 +180,12 @@ function scopedStockSource(file: string, source: string): string {
     );
     replace(
       'import { CommandPalette } from "../components/CommandPalette";',
-      'import { LazyCommandPalette as CommandPalette } from "~/components/LazyCommandPalette";',
+      "",
     );
+    // Mount the dialog inside CompanyShellFrame so it sees the same workspace
+    // and thread projections as the sidebar. Its first open must not replace it.
+    replace("    <CommandPalette>", "    <>");
+    replace("    </CommandPalette>", "    </>");
     replace(
       'import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";',
       'const AddProjectToMachineDialogHost = lazy(() => import("../components/AddProjectToMachineDialog").then((m) => ({ default: m.AddProjectToMachineDialogHost })));',
@@ -211,11 +222,24 @@ function scopedStockSource(file: string, source: string): string {
     replace('<ThreadPopoutHost />', '<Suspense fallback={null}><ThreadPopoutHost /></Suspense>');
     replace('<ThemeEditorHost />', '<Suspense fallback={null}><ThemeEditorHost /></Suspense>');
   }
+  if (file === "components/Sidebar.tsx") {
+    // Only native thread bindings awaiting their shell need a slot. T3 owns
+    // every admitted thread, its triage, keyboard navigation, search and menus.
+    replace("  const canShowEmptyState =", "  const workspace = useCommonSwarmSidebarSlots();\n  const canShowEmptyState = !workspace &&");
+    replace("                    for (const item of sidebarListItems) {", `                    if (!sidebarListItems.length) items.push(workspace?.pendingThreads);
+                    for (const item of sidebarListItems) {
+                      if (item.kind === "marker" && item.marker === "active-placeholder") items.push(workspace?.pendingThreads);`);
+    source = 'import { useCommonSwarmSidebarSlots } from "~/lib/stock-sidebar-slots";\n' + source;
+    replace("gt`No threads found`", "gt`No agents found`");
+    replace("gt`Thread search results`", "gt`Agent search results`");
+  }
   if (file === "hooks/useSettings.ts") {
-    replace('function emitClientSettingsChange()', `subscribeStockSettingsReset(() => {
+    replace('function emitClientSettingsChange()', `subscribeStockSettingsReset((sameView) => {
   clientSettingsHydrationGeneration++;
   clientSettingsHydrationPromise = null;
-  replaceClientSettingsSnapshot(DEFAULT_CLIENT_SETTINGS);
+  replaceClientSettingsSnapshot(sameView
+    ? sidebarSettingsForView(DEFAULT_CLIENT_SETTINGS, getClientSettingsSnapshot())
+    : DEFAULT_CLIENT_SETTINGS);
   setClientSettingsHydrationStatus("pending");
 });
 
@@ -227,7 +251,7 @@ function emitClientSettingsChange()`);
     replace('): Promise<ClientSettings> {\n  return enqueueClientSettingsPersistence', '): Promise<ClientSettings> {\n  const generation = stockSettingsGeneration();\n  return enqueueClientSettingsPersistence');
     replace('    for (;;) {\n      const current = getClientSettingsSnapshot();', '    for (;;) {\n      if (generation !== stockSettingsGeneration()) return getClientSettingsSnapshot();\n      const current = getClientSettingsSnapshot();');
     replace('      if (getClientSettingsSnapshot() === current)', '      if (generation !== stockSettingsGeneration()) return getClientSettingsSnapshot();\n      if (getClientSettingsSnapshot() === current)');
-    source = 'import { stockSettingsGeneration, subscribeStockSettingsReset } from "~/lib/stock-settings-storage";\n' + source;
+    source = 'import { sidebarSettingsForView, stockSettingsGeneration, subscribeStockSettingsReset } from "~/lib/stock-settings-storage";\n' + source;
   }
   return source;
 }

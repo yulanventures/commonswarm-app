@@ -7,7 +7,7 @@ import { useWorkspaceTabControls } from "../layout/workspace/WorkspaceTabsContex
 
 const SETTINGS_ROWS: ReadonlyArray<{ readonly route: string; readonly label: string }> = [
   { route: "SettingsAuth", label: "Account" },
-  { route: "SettingsEnvironments", label: "Hosts & Pairing" },
+  { route: "SettingsEnvironments", label: "Computers" },
   { route: "SettingsAppearance", label: "Appearance" },
   { route: "SettingsNotifications", label: "Notifications" },
   { route: "SettingsDiagnostics", label: "Diagnostics" },

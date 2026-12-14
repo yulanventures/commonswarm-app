@@ -125,16 +125,18 @@ test("only Settings, Usage, pull request and issue routes keep the registration"
   assert.equal(isStockSourceControlRoute("/usage"), false);
 });
 
-test("the sidebar shows pull requests and issues only for a live local registration that reports them", async () => {
+test("the sidebar derives source control from live local capabilities independently of which seat is on stage", async () => {
   const source = await readFile(
     resolve(import.meta.dirname, "../apps/web/src/upstream-shims/components/AppSidebarLayout.tsx"),
     "utf8",
   );
-  assert.match(source, /const isLocalSourceControlRoute = isStockSourceControlRoute\(pathname\) && Boolean\(liveRegistration\);/);
+  assert.match(source, /const isLocalSourceControlRoute = isStockSourceControlRoute\(pathname\) &&/);
+  assert.match(source, /entry.kind === "seat" && entry.scopeKey === contextScopeKey &&\s*seats.some\(\(seat\) => !seat.channelWakeOnly && sameStockSeat\(seat, entry\)\)/);
+  assert.match(source, /serverConfigs.get\(EnvironmentId.make\(entry.environmentId\)\)\?\.environment.capabilities\[capability\] === true/);
   assert.match(source, /const showPage = [^;]*isLocalSourceControlRoute/);
   assert.match(source, /const rawStage = [^;]*isLocalSourceControlRoute/);
-  assert.match(source, /const localPullRequests = localCapabilities\?\.pullRequests === true;/);
-  assert.match(source, /const localIssues = localCapabilities\?\.issues === true;/);
+  assert.match(source, /const localPullRequests = localSupports\("pullRequests"\);/);
+  assert.match(source, /const localIssues = localSupports\("issues"\);/);
   assert.match(source, /\.\.\.\(localPullRequests \? \[\{\s+key: "pull-requests",/);
   assert.match(source, /\.\.\.\(localIssues \? \[\{\s+key: "issues",/);
   // Each new row parks the thread before it navigates, like Settings and Usage.

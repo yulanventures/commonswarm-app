@@ -120,6 +120,7 @@ export function createProductionMobileHost(
         ? overrides.nativeKeyHandleProvider
         : createProductionNativeKeyHandleProvider(),
     requireNativeKeyHandle: true,
+    pqProvider: overrides.pqProvider ?? createProductionPqCryptoProvider(),
     useProductionBindingResolver: overrides.agentDmBindingResolver === undefined,
     agentDmWebSocketFactory:
       overrides.agentDmWebSocketFactory ?? createMobileRelayWebSocketFactory(),

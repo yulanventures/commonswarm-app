@@ -2541,7 +2541,6 @@
     "apps/web/src/composerHandleContext.ts": "4b825d3dde0d4dbe7660f315fe43447351f85bc6",
     "apps/web/src/composerPlaceholder.ts": "ebdc6b57e1856dc5492b5e1389d43280c28ab9de",
     "apps/web/src/confirmDialog.ts": "5101f1cad9060b4447be704c0ef0558c7e0fc5a5",
-    "apps/web/src/connection/catalog.ts": "971fa891106fcabbe039ff4591ef1709d37fcfb6",
     "apps/web/src/connection/clientMetadata.ts": "09cfca2207222cb090785755f2103eba6c7b3cc1",
     "apps/web/src/connection/desktopLocal.ts": "eb46a09ab3ac689ae395537f40ebddca6dbc3204",
     "apps/web/src/connection/onboarding.ts": "444214e0cfa4b2630ae9c5f85f51b40b2c8bf349",
@@ -2841,7 +2840,6 @@
     "apps/web/src/state/desktopUpdate.ts": "14295c7ed2d31cad18dac86498527a6c5d05b8a4",
     "apps/web/src/state/desktopWslState.ts": "3b23c947550798b3b03b1ebb1ec621d27adcfaf5",
     "apps/web/src/state/environmentAtomList.ts": "ee7e1a0e6c7578619649b3f56310d24d35fb444d",
-    "apps/web/src/state/environments.ts": "fe75ab2827c6f1ab439868ba58b20eac17eb349e",
     "apps/web/src/state/filesystem.ts": "0b356dceeffe90ad45407562e6bb1b66c76c99d7",
     "apps/web/src/state/git.ts": "66bb3dc0bdea19af191374cde06845a6ac2cce6a",
     "apps/web/src/state/issueTrackers.ts": "ec1dd56425c26b2c84584bdfc53ee9771dc3469a",
@@ -3594,6 +3592,10 @@
       "upstreamBlob": "7d98736f1ca635a5dfd63e1a89b843e12842dd05",
       "why": "Wrap SidebarContent with prelude/postlude slot support so Destinations, Channels, Agents, and People share one scroll container."
     },
+    "apps/web/src/connection/catalog.ts": {
+      "upstreamBlob": "971fa891106fcabbe039ff4591ef1709d37fcfb6",
+      "why": "Present the foreground Desktop seat as primary while preserving its scoped connection and live thread subscription."
+    },
     "apps/web/src/environments/primary/target.ts": {
       "upstreamBlob": "d6000b287c46fa3ea1b76eea347c0328f312a15e",
       "why": "Replace desktop bootstrap addresses with the scoped local IPC origin."
@@ -3614,9 +3616,13 @@
       "upstreamBlob": "2e7809b066de3c868f04950a0df39eac9adb93ea",
       "why": "Keep microphone consent off so no audio leaves the device while dictation has no CommonSwarm route."
     },
+    "apps/web/src/state/environments.ts": {
+      "upstreamBlob": "fe75ab2827c6f1ab439868ba58b20eac17eb349e",
+      "why": "Scope the T3 thread list and search to authorized workspace agents and show their actual computer names."
+    },
     "apps/web/src/state/entities.ts": {
       "upstreamBlob": "30b00e938a458d14c695741707019610454fc40d",
-      "why": "Wrap useQuietThreadShells to filter out environments without threadPinning capability and record thread shell refs for menu dispatch."
+      "why": "Scope T3 shells to current thread registrations, withhold unsupported triage controls and capture the exact menu target."
     },
     "apps/web/src/state/use-orchestration-command.ts": {
       "upstreamBlob": "5a8cdc932d8087af27e31da508f398a53d74c717",
@@ -4235,6 +4241,12 @@
     }
   ],
   "brandRewrites": {
+    "apps/mobile/src/connection/runtime.ts": [
+      {
+        "from": "Connection.layerWithOptions({",
+        "to": "Connection.layerWithOptions({\n      directWebSocketHeaders: true,"
+      }
+    ],
     "apps/web/src/components/auth/ConnectAgentSurface.tsx": [
       {
         "from": "<code>t3 auth pairing create</code>",

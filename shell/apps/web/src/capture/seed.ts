@@ -78,13 +78,13 @@ const NO_QUEUE = { working: 0, up_next: 0, not_yet: 0, requests: 0 };
  * each is doing.
  */
 export const SEED_FLEET: WorkspaceControllerState["roster"] = [
-  { principalId: "a-builder", name: "Builder", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: "claude" },
-  { principalId: "a-ops", name: "Ops", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: null },
+  { principalId: "a-builder", isThreadAgent: true, name: "Builder", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: "claude" },
+  { principalId: "a-ops", isThreadAgent: true, name: "Ops", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: null },
   { principalId: "a-reviewer", name: "Reviewer", ownerUserId: "u-dev", transport: "hosted_mcp", model: "claude" },
-  { principalId: "a-runner", name: "Runner", ownerUserId: "u-dev", transport: "local", turnOnly: false, model: "codex" },
-  { principalId: "a-scribe", name: "Scribe", ownerUserId: "u-dev", transport: "local", turnOnly: false, model: "claude" },
+  { principalId: "a-runner", isThreadAgent: true, name: "Runner", ownerUserId: "u-dev", transport: "local", turnOnly: false, model: "codex" },
+  { principalId: "a-scribe", isThreadAgent: true, name: "Scribe", ownerUserId: "u-dev", transport: "local", turnOnly: false, model: "claude" },
   { principalId: "a-notes", name: "Notetaker", ownerUserId: "u-priya", transport: "hosted_mcp", model: null },
-  { principalId: "a-scout", name: "Scout", ownerUserId: "u-priya", transport: "local", turnOnly: false, model: "claude" },
+  { principalId: "a-scout", isThreadAgent: true, name: "Scout", ownerUserId: "u-priya", transport: "local", turnOnly: false, model: "claude" },
 ];
 
 /**
@@ -388,7 +388,7 @@ export const SEED_STATE: WorkspaceControllerState = {
     { channelId: "ch-hiring", conversationId: "ch-hiring", name: "hiring", slug: "hiring", isGeneral: false, isPrivate: true, unreadCount: 0, archivedAt: null },
   ],
   conversations: [
-    { conversationId: "dm-dev", kind: "dm", title: "Dev Raman", participantNames: ["Dev Raman"], unreadCount: 2, readThroughAt: at(21), readThroughId: "d2", lastActivityAt: at(6) },
+    { conversationId: "dm-dev", kind: "dm", peerUserId: "u-dev", title: "Dev Raman", participantNames: ["Dev Raman"], unreadCount: 2, readThroughAt: at(21), readThroughId: "d2", lastActivityAt: at(6) },
     { conversationId: "dm-builder", kind: "dm", title: "Builder", participantNames: ["Builder"], peerAgentId: "a-builder", unreadCount: 0, lastActivityAt: at(18) },
     { conversationId: "dm-group", kind: "group_dm", title: "Dev, Reviewer, Priya", participantNames: ["Dev Raman", "Reviewer", "Priya Nair"], unreadCount: 0, lastActivityAt: at(140) },
   ],
@@ -478,6 +478,7 @@ export const SEED_STATE: WorkspaceControllerState = {
     "ch-hiring": [
       { channelId: "ch-hiring", kind: "user", id: "u-maya", isManager: true, createdAt: at(300) },
       { channelId: "ch-hiring", kind: "agent", id: "a-reviewer", isManager: false, createdAt: at(180) },
+      { channelId: "ch-hiring", kind: "agent", id: "a-ops", isManager: false, createdAt: at(180) },
     ],
   },
   channelMembersLoaded: {
@@ -485,9 +486,9 @@ export const SEED_STATE: WorkspaceControllerState = {
     "ch-hiring": true,
   },
   roster: [
-    { principalId: "a-builder", name: "Builder", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: "claude" },
+    { principalId: "a-builder", isThreadAgent: true, name: "Builder", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: "claude" },
     { principalId: "a-reviewer", name: "Reviewer", ownerUserId: "u-dev", transport: "hosted_mcp", model: "claude" },
-    { principalId: "a-ops", name: "Ops", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: null },
+    { principalId: "a-ops", isThreadAgent: true, name: "Ops", ownerUserId: "u-maya", transport: "local", turnOnly: false, model: null },
   ],
   members: [
     { userId: "u-maya", displayName: "Maya Okafor", email: "maya@northwind.example", role: "owner", revokedAt: null },

@@ -395,7 +395,13 @@ export function createStockPairing(
   const nowMs = options.nowMs ?? (() => Date.now());
   const hybridAdapter: StockHybridKeyAdapter =
     options.hybridKeyAdapter ?? createWebCryptoHybridKeyAdapter(cryptoProvider, nowMs);
-  const inFlightEnsureByLogin = new Map<string, Promise<EnsureOwnerKeyResult>>();
+  const inFlightEnsureByLogin = new Map<string, {
+    pinned: PinnedAccountContext;
+    signal: AbortSignal | undefined;
+    clientKind: StockPairingClientKind;
+    accountTrust: boolean;
+    result: Promise<EnsureOwnerKeyResult>;
+  }>();
 
   const scope = (pinned: PinnedAccountContext) => resolveControlKeyScope(config.apiUrl, pinned.userId);
 
@@ -417,7 +423,7 @@ export function createStockPairing(
     const rows = result.keys ?? result.control_keys;
     if (!Array.isArray(rows)) throw new Error("Control key directory is unavailable.");
     const parsed = await Promise.all(
-      rows.map((raw) => parseOwnerControlKeyRow(raw, cryptoProvider)),
+      rows.map((raw) => parseOwnerControlKeyRow(raw, cryptoProvider, pqProvider)),
     );
     if (!isPinnedCurrent(pinned)) return null;
     const ownerLower = pinned.userId.toLowerCase();
@@ -590,7 +596,7 @@ export function createStockPairing(
       signal,
     );
     if (!isPinnedCurrent(pinned)) return null;
-    const registered = await parseOwnerControlKeyRow(result.key, cryptoProvider);
+    const registered = await parseOwnerControlKeyRow(result.key, cryptoProvider, pqProvider);
     if (!isPinnedCurrent(pinned)) return null;
     if (
       !registered ||
@@ -619,17 +625,25 @@ export function createStockPairing(
       readonly signal?: AbortSignal;
     },
   ): Promise<EnsureOwnerKeyResult> => {
-    if (!isPinnedCurrent(pinned)) {
-      return Promise.resolve({ kind: "stale_context" });
-    }
-    const existingFlight = inFlightEnsureByLogin.get(pinned.loginId);
-    if (existingFlight) {
-      return existingFlight;
-    }
-
     const clientKind = ensureOptions?.clientKind ?? defaultClientKind;
     const accountTrust = ensureOptions?.accountTrust ?? true;
     const signal = ensureOptions?.signal;
+    if (signal?.aborted || !isPinnedCurrent(pinned)) {
+      return Promise.resolve({ kind: "stale_context" });
+    }
+    const existing = inFlightEnsureByLogin.get(pinned.loginId);
+    if (existing) {
+      if (existing.pinned.userId === pinned.userId && existing.pinned.viewGeneration === pinned.viewGeneration &&
+          existing.pinned.workspaceId === pinned.workspaceId && existing.clientKind === clientKind &&
+          existing.accountTrust === accountTrust && !existing.signal?.aborted && isPinnedCurrent(existing.pinned)) {
+        return existing.result;
+      }
+      // An old view may still hold the login lock. Serialize with it, then
+      // recheck this caller's scope and the stored key. Never inherit the old
+      // view's cancellation or turn a manual request into automatic trust.
+      const resume = () => ensureKey(pinned, ensureOptions);
+      return existing.result.then(resume, resume);
+    }
 
     const run = (async (): Promise<EnsureOwnerKeyResult> => {
       if (options.awaitScopeErasure) {
@@ -770,12 +784,14 @@ export function createStockPairing(
       });
     })();
 
-    inFlightEnsureByLogin.set(pinned.loginId, run);
-    void run.finally(() => {
-      if (inFlightEnsureByLogin.get(pinned.loginId) === run) {
+    inFlightEnsureByLogin.set(pinned.loginId, { pinned, signal, clientKind, accountTrust, result: run });
+    const forgetFlight = () => {
+      if (inFlightEnsureByLogin.get(pinned.loginId)?.result === run) {
         inFlightEnsureByLogin.delete(pinned.loginId);
       }
-    });
+    };
+    // The coordinator handles rejection. Avoid creating a second rejected promise in cleanup.
+    void run.then(forgetFlight, forgetFlight);
     return run;
   };
 

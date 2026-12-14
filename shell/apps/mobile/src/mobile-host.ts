@@ -38,6 +38,7 @@ import {
   DirectGoTrueAuth,
 } from "../../../packages/cloud-transport/src/index.ts";
 import {
+  LastViewStore,
   ShellAccountManager,
   ShellAuthError,
   ShellConnectionManager,
@@ -130,6 +131,7 @@ import {
   type OwnerControlKeysFetchResult,
   type OwnerHostDirectoryFetchResult,
   type PinnedHostIdentity,
+  type PqCryptoProvider,
   type RegisterClientControlKeyResult,
   type RelayWebSocketFactory,
   type RevokeClientControlKeyResult,
@@ -204,6 +206,7 @@ export interface MobileHostOptions {
   readonly useProductionBindingResolver?: boolean;
   readonly agentDmRelayUrl?: string;
   readonly agentDmCryptoProvider?: SessionCryptoProvider;
+  readonly pqProvider?: PqCryptoProvider;
   readonly agentDmFetch?: typeof globalThis.fetch;
   readonly agentDmWebSocketFactory?: RelayWebSocketFactory;
   readonly agentDmMaxActiveSessions?: number;
@@ -283,6 +286,9 @@ export class MobileHost {
   readonly connection: ShellConnectionManager;
 
   private _controller: WorkspaceController | null = null;
+  private lastView: LastViewStore | null = null;
+  private workspaceSelection: PinnedAccountContext | null = null;
+  private workspaceLoad: Promise<void> | null = null;
   private readonly webBrowser: MobileWebBrowserPort;
   private readonly supportsClaimedHttpsLinks: boolean;
   private readonly claimedHttpsCallbackUrl: string | null;
@@ -295,6 +301,7 @@ export class MobileHost {
   private readonly enableStatusBeacons: boolean;
   private readonly agentDmFetch: typeof globalThis.fetch | undefined;
   private readonly pairingCryptoProvider: SessionCryptoProvider;
+  readonly pqProvider: PqCryptoProvider | undefined;
   private readonly mcpConnectorAuthority: MobileMcpConnectorAuthorityPort | null;
   private readonly networkState: ReturnType<typeof createMobileNetworkState>;
   private readonly warmResumeHostTimeoutMs: number;
@@ -352,6 +359,7 @@ export class MobileHost {
         requireNativeKeyHandle: options.requireNativeKeyHandle,
       });
     this.pairingCryptoProvider = options.agentDmCryptoProvider ?? this.controlKeys.getCryptoProvider();
+    this.pqProvider = options.pqProvider;
     this.prefs = new MobilePrefsStore(options.prefsStorage ?? createMemoryKeyValueStorage());
 
     const registeredCallbacks: string[] = [MOBILE_CUSTOM_CALLBACK_URL];
@@ -453,6 +461,25 @@ export class MobileHost {
 
   async initialize(): Promise<MobileAuthStateSnapshot> {
     await this.credentials.verifyAvailability();
+    const storage = this.vaultV2Credentials ?? this.credentials;
+    this.lastView ??= new LastViewStore({
+      originHash: this.accounts.originHash,
+      storage: {
+        getItem: (key) => storage.getItem(key),
+        setItem: (key, value) => storage.setItem(key, value),
+        removeItem: (key) => {
+          // Login erasure and reconciliation both run on sign-out. Never queue
+          // another native delete for an absent or already tombstoned preference.
+          try {
+            if (storage.getItem(key) === null) return;
+          } catch {
+            // Still request erasure if the store could not confirm absence.
+          }
+          storage.removeItem(key);
+        },
+      },
+      accounts: this.accounts,
+    });
     void this.controller;
     await this.accounts.restorePersistedAccount();
     const snap = this.getAuthStateSnapshot();
@@ -612,22 +639,64 @@ export class MobileHost {
     };
   }
 
+  rememberedWorkspaceId(): string | null {
+    const login = this.accounts.getActiveAccount()?.loginId;
+    return this.lastView?.getAccountView(login)?.lastWorkspaceId ?? null;
+  }
+
+  private async loadWorkspace(workspaceId: string, directoryFirst: boolean): Promise<void> {
+    const load = this.controller.selectWorkspace(workspaceId, { directoryFirst });
+    this.workspaceLoad = load;
+    try {
+      await load;
+    } finally {
+      if (this.workspaceLoad === load) this.workspaceLoad = null;
+    }
+  }
+
+  // Commands invalidate pending workspace reads. Let the initial lists settle
+  // before registering a new key, and release a superseded login immediately.
+  async waitForWorkspaceLoad(signal?: AbortSignal): Promise<void> {
+    while (this.workspaceLoad) {
+      if (signal?.aborted) throw new ShellAuthError("stale_context", "Workspace changed.");
+      const load = this.workspaceLoad;
+      await new Promise<void>((resolve, reject) => {
+        const cancel = () => reject(new ShellAuthError("stale_context", "Workspace changed."));
+        signal?.addEventListener("abort", cancel, { once: true });
+        void load.then(resolve, reject).finally(() => signal?.removeEventListener("abort", cancel));
+      });
+    }
+  }
+
   /**
    * Select active workspace with post-teardown revalidation and storage-fenced mutation
    * so a concurrent OAuth promotion or account switch can NEVER carry the previous
    * account's workspace ID into the new account's view.
    */
-  async selectWorkspace(workspaceId: string | null): Promise<MobileAuthStateSnapshot> {
+  async selectWorkspace(
+    workspaceId: string | null,
+    options: { readonly initial?: boolean } = {},
+  ): Promise<MobileAuthStateSnapshot> {
+    // A tap takes priority over launch discovery even while disconnect() is pending.
+    if (options.initial && this.workspaceSelection?.isCurrent(null)) return this.getAuthStateSnapshot();
     const pinned = this.requirePinnedContext();
-    this.agentDms.disposeAll();
-    await this.connection.disconnect("workspace_switch");
-    this.clearMemoryCachesCb?.();
-    this.assertStillCurrent(pinned);
-    this.accounts.setActiveWorkspace(workspaceId, { expectedContext: pinned });
-    if (workspaceId !== null) {
-      await this.controller.selectWorkspace(workspaceId, { directoryFirst: true });
+    this.workspaceSelection = pinned;
+    try {
+      this.agentDms.disposeAll();
+      await this.connection.disconnect("workspace_switch");
+      if (this.workspaceSelection !== pinned) return this.getAuthStateSnapshot();
+      this.assertStillCurrent(pinned);
+      this.clearMemoryCachesCb?.();
+      this.accounts.setActiveWorkspace(workspaceId, { expectedContext: pinned });
+      if (workspaceId !== null) {
+        // Do not save a first-run fallback during an outage as an explicit choice.
+        if (!options.initial) this.lastView?.rememberWorkspace(pinned.loginId, workspaceId);
+        await this.loadWorkspace(workspaceId, true);
+      }
+      return this.getAuthStateSnapshot();
+    } finally {
+      if (this.workspaceSelection === pinned) this.workspaceSelection = null;
     }
-    return this.getAuthStateSnapshot();
   }
 
   /**
@@ -711,7 +780,7 @@ export class MobileHost {
     if (pinned.workspaceId !== wake.workspaceId) {
       return { wake, fetched: false, reason: "non_active_workspace" };
     }
-    await this.controller.selectWorkspace(wake.workspaceId);
+    await this.loadWorkspace(wake.workspaceId, false);
     if (!pinned.isCurrent(wake.workspaceId)) {
       return { wake, fetched: false, reason: "stale_context" };
     }
@@ -793,6 +862,7 @@ export class MobileHost {
       getAccessToken: (ctx, signal) => this.accounts.getValidAccessToken(ctx, { signal }),
       ...(this.agentDmFetch ? { fetchFn: this.agentDmFetch } : {}),
       cryptoProvider: this.pairingCryptoProvider,
+      pqProvider: this.pqProvider,
     });
   }
 
@@ -827,6 +897,7 @@ export class MobileHost {
         }),
       ...(this.agentDmFetch ? { fetchFn: this.agentDmFetch } : {}),
       cryptoProvider: this.pairingCryptoProvider,
+      pqProvider: this.pqProvider,
       nowMs: this.nowMs,
     });
   }
@@ -1657,6 +1728,7 @@ export class MobileHost {
     this._controller?.destroy();
     await this.connection.disconnect("mobile_shutdown");
     this.clearMemoryCachesCb?.();
+    await this.lastView?.flush();
     this.accounts.destroy();
     await this.vaultV2Credentials?.destroy();
   }

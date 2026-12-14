@@ -941,11 +941,6 @@ pre,
   margin-top: 4px;
 }
 
-[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"][data-cs-has-threads="false"]:not(:has([role="listbox"], [role="status"])),
-[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"][data-cs-hide-threads="true"] {
-  display: none;
-}
-
 /* ---- 6. CommonSwarm kit parts whose values depend on data, not class names ------------------ */
 
 /* Rules the primitives library would inject as a <style> element (blocked by style-src 'self'). */

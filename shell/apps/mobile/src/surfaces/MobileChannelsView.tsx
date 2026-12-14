@@ -11,6 +11,7 @@ import {
   View,
 } from "react-native";
 import IconChevronLeft from "@tabler/icons-react-native/IconChevronLeft";
+import IconRobot from "@tabler/icons-react-native/IconRobot";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MobileWorkspaceHome, type DirectoryProps } from "./MobileWorkspaceHome.tsx";
 import type { ActiveFeedTarget, SignalRecord } from "../../../../packages/contracts/src/index.ts";
@@ -28,9 +29,21 @@ import {
   resolveMobileComposerSendPolicy,
   submitMobileChannelComposer,
 } from "../lib/mobile-composer-send.ts";
-import { mobileInbox, threadDestination, type InboxTarget } from "../lib/mobile-inbox.ts";
 import {
+  channelAuthorThreads,
+  connectionIssue,
+  isPeopleConversation,
+  mobileInbox,
+  threadDestination,
+  threadRegistration,
+  type InboxRow,
+  type InboxTarget,
+} from "../lib/mobile-inbox.ts";
+import type { MobileThreadBinding } from "../lib/mobile-stock-directory.ts";
+import {
+  isChannelWakeOnlyEnvironment,
   observeRemoteStock,
+  openRemoteStock,
   remoteStockEnvironments,
 } from "../upstream-shims/lib/stock-transport.ts";
 import { formatCompactTimestamp } from "../lib/mobile-format.ts";
@@ -46,6 +59,53 @@ import { EnrichedMarkdownText } from "../upstream-shims/_modules/react-native-en
 import { useCommonSwarmAuth } from "../upstream-shims/features/cloud/CloudAuthProvider.tsx";
 
 const QUICK_REACTIONS = ["\uD83D\uDC4D", "\u2705", "\uD83D\uDC40"] as const;
+
+function ChannelAuthor({
+  author,
+  thread,
+  pendingEnvironmentId,
+  onOpen,
+}: {
+  author: SignalRecord["author"];
+  thread: InboxRow | null;
+  pendingEnvironmentId: string | undefined;
+  onOpen: (target: InboxTarget) => void;
+}) {
+  const connecting =
+    thread?.target.kind === "thread" &&
+    thread.target.binding.environmentId === pendingEnvironmentId;
+  const name = (
+    <Text
+      numberOfLines={1}
+      style={{ color: "#f0f0ed", fontSize: 14, fontWeight: "700", flexShrink: 1 }}
+    >
+      {author.displayName}
+    </Text>
+  );
+  if (!thread?.computer || thread.target.kind !== "thread") {
+    return (
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+        {author.kind === "agent" ? <IconRobot size={16} color="#969ba5" /> : null}
+        {name}
+      </View>
+    );
+  }
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Open ${thread.title} on ${thread.computer.label}`}
+      onPress={() => onOpen(thread.target)}
+      hitSlop={6}
+      style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minHeight: 32 }}
+    >
+      <IconRobot size={16} color="#d6f25c" />
+      {name}
+      <Text numberOfLines={1} style={{ color: "#969ba5", fontSize: 12, flexShrink: 1 }}>
+        {connecting ? "Connecting" : thread.computer.label}
+      </Text>
+    </Pressable>
+  );
+}
 
 function feedTitle(
   activeFeed: ActiveFeedTarget | null,
@@ -71,57 +131,10 @@ function feedTitle(
   );
 }
 
-export function MobileChannelsView(
-  props: DirectoryProps & {
-    threadShells: Parameters<typeof mobileInbox>[0]["threads"];
-    onOpenThread: (params: { environmentId: string; threadId: string }) => void;
-    onOpenHosts: () => void;
-  },
-) {
+/** Use the same scoped destinations for the inbox, the Agents tab and the unread badge. */
+export function useMobileInbox(threadShells: Parameters<typeof mobileInbox>[0]["threads"]) {
+  const { host, authState, workspaceState, stockStatus } = useCommonSwarmAuth();
   const registry = useSyncExternalStore(observeRemoteStock, remoteStockEnvironments);
-  const { host, authState, workspaceState, selectWorkspace, stockStatus, refreshHosts } =
-    useCommonSwarmAuth();
-  const [opened, setOpened] = useState<ActiveFeedTarget | null>(null);
-  const [reading, setReading] = useState(false);
-  const messages = useRef<React.ComponentRef<typeof ScrollView>>(null);
-  const followLatest = useRef(true);
-  const request = useRef(0);
-  const [openingDm, setOpeningDm] = useState(false);
-  const insets = useSafeAreaInsets();
-  const [drafts, setDrafts] = useState<MobileComposerDrafts>({});
-  const [sending, setSending] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  const scopeKey = mobileDraftScope(
-    authState.activeAccount?.loginId ?? null,
-    authState.activeWorkspaceId,
-    authState.viewGeneration,
-  );
-
-  // Clear local draft & error whenever account or workspace switches.
-  useEffect(() => {
-    setDrafts((current) => retainMobileDraftScope(current, scopeKey));
-
-    setActionError(null);
-    setOpened(null);
-    setReading(false);
-    setOpeningDm(false);
-    return () => {
-      request.current++;
-    };
-  }, [scopeKey, props.visit]);
-
-  const { channels, directMessages } = useMemo(
-    () =>
-      buildMobileFeedLists(
-        workspaceState?.channels ?? [],
-        workspaceState?.conversations ?? [],
-        workspaceState?.activeFeed ?? null,
-      ),
-    [workspaceState?.channels, workspaceState?.conversations, workspaceState?.activeFeed],
-  );
-
   const ownedAgents = useMemo(
     () => selectOwnedRosterAgents(workspaceState?.roster ?? [], authState.activeAccount?.userId),
     [workspaceState?.roster, authState.activeAccount?.userId],
@@ -143,8 +156,9 @@ export function MobileChannelsView(
         scope: scope === liveScope ? scope : null,
         viewerId: account?.userId,
         status: stockStatus,
+        isChannelOnly: isChannelWakeOnlyEnvironment,
         registry,
-        threads: props.threadShells,
+        threads: threadShells,
         ownedAgents,
         members: workspaceState?.members ?? [],
         conversations: workspaceState?.conversations ?? [],
@@ -155,14 +169,155 @@ export function MobileChannelsView(
       account?.userId,
       stockStatus,
       registry,
-      props.threadShells,
+      threadShells,
       ownedAgents,
       workspaceState?.members,
       workspaceState?.conversations,
     ],
   );
 
+  return { registry, inbox, scope, liveScope };
+}
+
+export function MobileChannelsView(
+  props: DirectoryProps & {
+    directory: ReturnType<typeof useMobileInbox>;
+    onOpenThread: (params: { environmentId: string; threadId: string }) => void;
+  },
+) {
+  const { registry, inbox, scope, liveScope } = props.directory;
+  const { host, authState, workspaceState, selectWorkspace, stockStatus, refreshHosts } =
+    useCommonSwarmAuth();
+  const [opened, setOpened] = useState<ActiveFeedTarget | null>(null);
+  const [reading, setReading] = useState(false);
+  const messages = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const followLatest = useRef(true);
+  const request = useRef(0);
+  const [openingDm, setOpeningDm] = useState(false);
+  const [pendingThread, setPendingThread] = useState<{
+    binding: MobileThreadBinding;
+    scope: string;
+    requestId: number;
+  } | null>(null);
+  const attemptedThread = useRef<number | null>(null);
+  const insets = useSafeAreaInsets();
+  const [drafts, setDrafts] = useState<MobileComposerDrafts>({});
+  const [sending, setSending] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const scopeKey = mobileDraftScope(
+    authState.activeAccount?.loginId ?? null,
+    authState.activeWorkspaceId,
+    authState.viewGeneration,
+  );
+
+  // Clear local draft & error whenever account or workspace switches.
+  useEffect(() => {
+    setDrafts((current) => retainMobileDraftScope(current, scopeKey));
+
+    setActionError(null);
+    setOpened(null);
+    setReading(false);
+    setOpeningDm(false);
+    setPendingThread(null);
+    return () => {
+      request.current++;
+    };
+  }, [scopeKey, props.visit]);
+
+  const { channels, directMessages } = useMemo(
+    () =>
+      buildMobileFeedLists(
+        workspaceState?.channels ?? [],
+        workspaceState?.conversations ?? [],
+        workspaceState?.activeFeed ?? null,
+      ),
+    [workspaceState?.channels, workspaceState?.conversations, workspaceState?.activeFeed],
+  );
+
+  // A tap can arrive before the directory or the encrypted T3 connection is ready.
+  // Keep only that tap, recheck every coordinate at navigation, and never open a second DM.
+  useEffect(() => {
+    if (!pendingThread) return;
+    const timer = setTimeout(() => {
+      if (request.current !== pendingThread.requestId) return;
+      setPendingThread(null);
+      setActionError("Could not reach this computer. Tap the agent to retry.");
+    }, 15_000);
+    return () => clearTimeout(timer);
+  }, [pendingThread]);
+
+  useEffect(() => {
+    if (!pendingThread) return;
+    const { binding, requestId } = pendingThread;
+    const pinned = host?.accounts.pinContext();
+    if (
+      !host ||
+      !pinned?.isCurrent(authState.activeWorkspaceId) ||
+      request.current !== requestId ||
+      pendingThread.scope !== scope ||
+      scope !== liveScope ||
+      !selectOwnedRosterAgents(host.controller.getState().roster, pinned.userId).some(
+        (agent) => agent.principalId.toLowerCase() === binding.principalId.toLowerCase(),
+      )
+    ) {
+      setPendingThread(null);
+      return;
+    }
+    if (stockStatus.scopeKey !== scope) return;
+    if (isChannelWakeOnlyEnvironment(binding.environmentId)) {
+      setPendingThread(null);
+      setActionError("This agent is available in channels only.");
+      return;
+    }
+    const issue = connectionIssue(stockStatus.pairingStatesByDeviceId[binding.deviceId]);
+    if (issue) {
+      setPendingThread(null);
+      setActionError(issue);
+      return;
+    }
+    const live = remoteStockEnvironments();
+    const destination = threadDestination(binding, scope, stockStatus, live);
+    if (destination) {
+      request.current++;
+      setPendingThread(null);
+      props.onOpenThread(destination);
+      return;
+    }
+    const entry = threadRegistration(binding, scope, stockStatus, live);
+    if (!entry || attemptedThread.current === requestId) return;
+    attemptedThread.current = requestId;
+    const failed = () => {
+      if (request.current !== requestId || !pinned.isCurrent(pinned.workspaceId)) return;
+      setPendingThread(null);
+      setActionError(
+        isChannelWakeOnlyEnvironment(binding.environmentId)
+          ? "This agent is available in channels only."
+          : `Could not reach ${entry.label}. Tap the agent to retry.`,
+      );
+    };
+    try {
+      void openRemoteStock(entry).registration.catch(failed);
+    } catch {
+      failed();
+    }
+  }, [
+    pendingThread,
+    registry,
+    stockStatus,
+    host,
+    scope,
+    liveScope,
+    authState.activeWorkspaceId,
+    props.onOpenThread,
+  ]);
+
   const activeFeed = workspaceState?.activeFeed ?? null;
+  const threadForAuthor = useMemo(
+    () => channelAuthorThreads(inbox.rows, authState.activeWorkspaceId),
+    [inbox.rows, authState.activeWorkspaceId],
+  );
   const sendPolicy = useMemo(
     () =>
       resolveMobileComposerSendPolicy({
@@ -199,6 +354,7 @@ export function MobileChannelsView(
     if (!host || !pinned?.isCurrent(authState.activeWorkspaceId)) return;
     const id = ++request.current;
     setOpeningDm(false);
+    setPendingThread(null);
     followLatest.current = true;
     setOpened(target);
     setReading(true);
@@ -307,6 +463,7 @@ export function MobileChannelsView(
       return;
     const id = ++request.current;
     setActionError(null);
+    setPendingThread(null);
     const state = host.controller.getState();
     if (target.kind === "thread") {
       const owned = selectOwnedRosterAgents(state.roster, pinned.userId);
@@ -322,57 +479,28 @@ export function MobileChannelsView(
       );
       if (destination) props.onOpenThread(destination);
       else {
+        setPendingThread({ binding: target.binding, scope, requestId: id });
         refreshHosts();
-        props.onOpenHosts();
       }
       return;
     }
-    const conversation =
-      target.kind === "conversation"
-        ? state.conversations.find((c) => c.conversationId === target.conversationId)
-        : null;
-    const agentId =
-      target.kind === "agent"
-        ? target.principalId
-        : conversation?.kind === "dm"
-          ? conversation.peerAgentId
-          : null;
-    const owned =
-      agentId &&
-      selectOwnedRosterAgents(state.roster, pinned.userId).find(
-        (a) => a.principalId.toLowerCase() === agentId.toLowerCase(),
+    if (target.kind === "conversation") {
+      const conversation = state.conversations.find(
+        (c) => c.conversationId === target.conversationId,
       );
-    if (target.kind === "agent" && !owned) return;
+      if (conversation && isPeopleConversation(conversation, pinned.userId)) {
+        await handleSelectFeed(target);
+      }
+      return;
+    }
     if (
-      target.kind === "user" &&
-      (target.userId === pinned.userId ||
-        !state.members.some((member) => !member.revokedAt && member.userId === target.userId))
+      target.userId.toLowerCase() === pinned.userId.toLowerCase() ||
+      !state.members.some((member) => !member.revokedAt && member.userId === target.userId)
     )
       return;
     setOpeningDm(true);
     try {
-      // A tap can beat the first directory poll. Check the existing binding before
-      // asking the workspace to create an ordinary conversation for this agent.
-      if (owned && stockStatus.scopeKey !== scope && pinned.workspaceId) {
-        const resolved = await host.agentDms
-          .getBindingResolver()
-          ?.resolveForAgent(pinned, owned.principalId, pinned.workspaceId);
-        if (!pinned.isCurrent() || id !== request.current) return;
-        if (resolved?.binding?.engineThreadId && !resolved.binding.channelWakeOnly) {
-          refreshHosts();
-          setActionError("Connecting to the agent host. Try again in a moment.");
-          return;
-        }
-      }
-      if (target.kind === "conversation") {
-        setOpeningDm(false);
-        if (conversation) await handleSelectFeed(target);
-        return;
-      }
-      const conversationId =
-        target.kind === "user"
-          ? await host.controller.openUserDirectMessage(target.userId)
-          : await host.controller.openAgentDirectMessage(target.principalId);
+      const conversationId = await host.controller.openUserDirectMessage(target.userId);
       if (!pinned.isCurrent() || id !== request.current) return;
       const current = host.controller.getState();
       if (
@@ -407,15 +535,31 @@ export function MobileChannelsView(
     }
   };
 
-  if (!workspaceState || !activeFeed || !isSameActiveFeedTarget(opened, activeFeed)) {
+  const visibleFeed =
+    activeFeed?.kind === "channel" ||
+    (activeFeed?.kind === "conversation" &&
+      workspaceState?.conversations.some(
+        (c) =>
+          c.conversationId === activeFeed.conversationId &&
+          isPeopleConversation(c, authState.activeAccount?.userId),
+      ));
+  if (
+    !workspaceState ||
+    !activeFeed ||
+    !visibleFeed ||
+    !isSameActiveFeedTarget(opened, activeFeed)
+  ) {
     return (
       <MobileWorkspaceHome
         key={props.visit}
         section={props.section}
         visit={props.visit}
         onNavigate={props.onNavigate}
+        onShowThreads={props.onShowThreads}
+        pendingEnvironmentId={pendingThread?.binding.environmentId}
         channels={channels}
         dms={inbox.rows}
+        discovering={Boolean(scope && (scope !== liveScope || scope !== stockStatus.scopeKey))}
         contacts={inbox.contacts}
         onCreate={handleCreateChannel}
         onDm={handleOpenDm}
@@ -429,6 +573,7 @@ export function MobileChannelsView(
   }
 
   const goBack = () => {
+    setPendingThread(null);
     if (activeThreadRootId) {
       host?.controller.setActiveThreadRoot(null);
     } else {
@@ -524,30 +669,12 @@ export function MobileChannelsView(
                   gap: 8,
                 }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                  <Text
-                    numberOfLines={1}
-                    style={{ color: "#f0f0ed", fontSize: 14, fontWeight: "700" }}
-                  >
-                    {signal.author.displayName}
-                  </Text>
-                  {signal.author.kind === "agent" ? (
-                    <View
-                      style={{
-                        backgroundColor: "#1f2618",
-                        borderColor: "#425229",
-                        borderWidth: 1,
-                        borderRadius: 6,
-                        paddingHorizontal: 5,
-                        paddingVertical: 1,
-                      }}
-                    >
-                      <Text style={{ color: "#d6f25c", fontSize: 10, fontWeight: "700" }}>
-                        AGENT
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
+                <ChannelAuthor
+                  author={signal.author}
+                  thread={threadForAuthor(signal)}
+                  pendingEnvironmentId={pendingThread?.binding.environmentId}
+                  onOpen={handleOpenDm}
+                />
                 <Text style={{ color: "#777e88", fontSize: 11 }}>
                   {formatCompactTimestamp(signal.createdAt)}
                 </Text>

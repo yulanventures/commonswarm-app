@@ -20,7 +20,7 @@ import {
 } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   createHostHybridSignerV2,
   generateHostDeviceIdentity,
@@ -39,6 +39,7 @@ import {
   createStockRemoteRegistry,
   decodeRelayV2InnerOwnerMessage,
   encodeRelayV2InnerOwnerMessage,
+  parseOwnerControlKeyRow,
   pqDecodeBase64Url,
   remoteStockFetch,
   resolveControlKeyScope,
@@ -57,6 +58,7 @@ import {
   SecureStoreControlKeyStore,
   createMobileStockHybridKeyAdapter,
   enrollMobileOwnerControlKey,
+  mobileThreadWorkspace,
   startMobileStockDirectory,
   type MobileSecureStorePort,
 } from "../apps/mobile/src/index.ts";
@@ -79,6 +81,72 @@ function fakeJwt(payload: Record<string, unknown>): string {
 }
 
 const ANON_KEY = fakeJwt({ role: "anon", ref: "commonswarm" });
+
+test("mobile workspace discovery requires an accessible, current, same-owner automatic thread", () => {
+  const workspace = { workspaceId: WORKSPACE_A, role: "owner" as const, name: "Alpha", orgId: null };
+  const device = {
+    deviceId: "mac", ownerUserId: OWNER_ID, deviceGeneration: 1, controlKeyEpoch: 1,
+    label: "Computer", lastSeenAt: null, identityPubEd25519: "key", secretBoxPubX25519: "box",
+    secretBoxPubSig: "signature",
+    accountIdentity: {
+      deviceGeneration: 1, pairingMode: "account_auto" as const, identityPubEd25519: "key",
+      identityPubMlDsa65: "pq", identityKeyId: "id", hybridFingerprintSha384: "digest",
+      attestation: {}, publishedAt: null,
+    },
+  };
+  const binding = {
+    bindingId: BINDING_ID, bindingEpoch: 1, deviceId: "mac", deviceGeneration: 1,
+    principalId: "thread-owner", primaryWorkspaceId: WORKSPACE_A, ownerUserId: OWNER_ID,
+    engineThreadId: "thread-1", inboundPolicy: "owner_only" as const,
+  };
+  const agents = [{
+    principal_id: binding.principalId, transport: "local", workspaces: [{ workspace_id: WORKSPACE_A }],
+  }];
+  const directory = { bindings: [binding], devices: [device] };
+  assert.equal(mobileThreadWorkspace([workspace], OWNER_ID, directory, agents), WORKSPACE_A);
+  const other = { ...workspace, workspaceId: WORKSPACE_B };
+  const both = { devices: [device], bindings: [
+    binding, { ...binding, primaryWorkspaceId: WORKSPACE_B, bindingId: "other" },
+  ] };
+  const shared = [{ ...agents[0], workspaces: [{ workspace_id: WORKSPACE_A }, { workspace_id: WORKSPACE_B }] }];
+  assert.equal(mobileThreadWorkspace([workspace, other], OWNER_ID, both, shared), null);
+  assert.equal(mobileThreadWorkspace([other, workspace], OWNER_ID, both, shared), null);
+  assert.equal(mobileThreadWorkspace([other], OWNER_ID, both, shared), WORKSPACE_B);
+  assert.equal(mobileThreadWorkspace([other, workspace], OWNER_ID, both, agents), WORKSPACE_A);
+  assert.equal(mobileThreadWorkspace([], OWNER_ID, directory, agents), null);
+  assert.equal(mobileThreadWorkspace([{ ...workspace, archivedAt: "removed" }], OWNER_ID, directory, agents), null);
+  assert.equal(mobileThreadWorkspace([workspace], "other", directory, agents), null);
+  for (const invalid of [
+    { ...device, revokedAt: "removed" },
+    { ...device, ownerUserId: "other" },
+    { ...device, accountIdentity: null },
+    { ...device, accountIdentity: { ...device.accountIdentity, pairingMode: "manual_sas" as const } },
+    { ...device, accountIdentity: { ...device.accountIdentity, identityPubEd25519: "old-key" } },
+    { ...device, accountIdentity: { ...device.accountIdentity, deviceGeneration: 2 } },
+  ]) {
+    assert.equal(mobileThreadWorkspace([workspace], OWNER_ID, { ...directory, devices: [invalid] }, agents), null);
+  }
+  for (const invalid of [
+    { ...binding, revokedAt: "removed" },
+    { ...binding, ownerUserId: "other" },
+    { ...binding, engineThreadId: null },
+    { ...binding, channelWakeOnly: true },
+    { ...binding, wakeThreadMode: "new_thread" as const },
+    { ...binding, deviceGeneration: 2 },
+    { ...binding, primaryWorkspaceId: WORKSPACE_B },
+  ]) {
+    assert.equal(mobileThreadWorkspace([workspace], OWNER_ID, { ...directory, bindings: [invalid] }, agents), null);
+  }
+  for (const invalid of [
+    { ...agents[0], revoked_at: "removed" },
+    { ...agents[0], transport: "hosted_mcp" },
+    { ...agents[0], workspaces: [{ workspace_id: WORKSPACE_A, revoked_at: "removed" }] },
+    { ...agents[0], workspaces: [{ workspace_id: WORKSPACE_A, archived_at: "removed" }] },
+    { ...agents[0], workspaces: [{ workspace_id: WORKSPACE_B }] },
+  ]) {
+    assert.equal(mobileThreadWorkspace([workspace], OWNER_ID, directory, [invalid]), null);
+  }
+});
 
 /**
  * Node-backed simulation matching the exact base64 wire contract of
@@ -582,7 +650,76 @@ test("Slice 1B mobile hybrid OS-Keychain storage chunks ML-DSA-65 <= 1400 chars,
   assert.equal(entries.size, 0, "clearScope must wipe all SecureStore entries including ML-DSA-65 chunks");
 });
 
-test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 stock hydration -> synchronous scope-switch disposal", async (t) => {
+test("Hermes accepts a verified account key at enrollment and cold start without browser SHA-384", async (t) => {
+  const { mod } = createMockSwiftCryptoKitModule();
+  const pqProvider = createMobilePqCryptoProvider(mod);
+  const { port } = createMemorySecureStore();
+  const pinned: PinnedAccountContext = {
+    loginId: "mobile-same-account",
+    userId: OWNER_ID,
+    workspaceId: WORKSPACE_A,
+    viewGeneration: 1,
+    isCurrent: () => true,
+  };
+  // Reproduce the actual mobile bootstrap. Only SHA-256 is installed on crypto.subtle.
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, "digest", (algorithm: AlgorithmIdentifier, bytes: BufferSource) => {
+    if ((typeof algorithm === "string" ? algorithm : algorithm.name) !== "SHA-256") {
+      throw new Error("Unsupported mobile subtle.digest algorithm");
+    }
+    return digest(algorithm, bytes);
+  });
+  const rows: Record<string, unknown>[] = [];
+  const open = () => {
+    const store = new SecureStoreControlKeyStore({
+      secureStore: port,
+      nativeKeyHandleProvider: createNativeControlKeyHandleProvider(mod),
+      requireNativeKeyHandle: true,
+    });
+    return createStockPairing(
+      { apiUrl: API_URL, anonKey: ANON_KEY },
+      store,
+      {
+        read: async () => ({ keys: rows }) as never,
+        command: async (_, request) => {
+          const cmd = request.command as Record<string, unknown>;
+          assert.equal(cmd.account_trust, true);
+          const pq = cmd.pq_v2 as Record<string, unknown>;
+          const key = {
+            key_id: cmd.key_id, user_id: OWNER_ID, label: cmd.label, client_kind: cmd.client_kind,
+            public_key_p256: cmd.public_key_p256, fingerprint_sha256: cmd.fingerprint_sha256,
+            created_at: new Date().toISOString(), revoked_at: null,
+            account_trusted_at: new Date().toISOString(), pq_protocol_floor: 2,
+            pq_suite: pq.suite, pq_pubkey_ml_dsa_65: pq.ml_dsa_65_public_key,
+            pq_hybrid_fingerprint_sha384: pq.hybrid_fingerprint_sha384,
+          };
+          rows.push(key);
+          return { status: "committed", key } as never;
+        },
+      },
+      {
+        clientKind: "mobile",
+        cryptoProvider: store.getCryptoProvider(),
+        pqProvider,
+        hybridKeyAdapter: createMobileStockHybridKeyAdapter(store, API_URL),
+      },
+    );
+  };
+  assert.equal((await open().ensureKey(pinned)).kind, "ready");
+  assert.equal((await open().ensureKey(pinned)).kind, "ready");
+  assert.equal(rows.length, 1, "a trusted phone must not register a second key on relaunch");
+  const tampered = { ...rows[0], pq_hybrid_fingerprint_sha384: "0".repeat(96) };
+  assert.equal(await parseOwnerControlKeyRow(tampered, undefined, pqProvider), null);
+  rows[0]!.revoked_at = new Date().toISOString();
+  assert.equal((await open().ensureKey(pinned)).kind, "key_revoked");
+  assert.equal(rows.length, 1, "revocation must not trigger re-enrollment");
+});
+
+test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 stock hydration -> synchronous scope-switch disposal", (t) => exerciseMobileRelay(t, "fresh"));
+test("Slice 1B an enrolled phone connects automatically when the live workspace roster arrives", (t) => exerciseMobileRelay(t, "restored"));
+test("Slice 1B sign-out cancels enrollment before a pending workspace load finishes", (t) => exerciseMobileRelay(t, "cancel"));
+
+async function exerciseMobileRelay(t: TestContext, mode: "fresh" | "restored" | "cancel") {
   const { mod } = createMockSwiftCryptoKitModule();
   const mobilePq = createMobilePqCryptoProvider(mod);
   const nativeProvider = createNativeControlKeyHandleProvider(mod);
@@ -639,6 +776,11 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
 
   const readCalls: string[] = [];
   const commandCalls: string[] = [];
+  const activeId = "55555555-5555-4555-8555-555555555555";
+  const retiredId = "55555555-5555-4555-8555-555555555556";
+  const releaseRoster = Promise.withResolvers<void>();
+  const enrolling = Promise.withResolvers<{ pending: Promise<void> }>();
+  const firstDirectory = Promise.withResolvers<MobileStockDirectoryStatus>();
   const transport: EnvironmentTransportPort = {
     getCapabilities: () => ({
       supportsCloudWorkspaces: true,
@@ -655,10 +797,24 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
       if (req.resource === "workspaces") {
         return {
           workspaces: [
-            { workspace_id: WORKSPACE_A, name: "Alpha", role: "owner" },
             { workspace_id: WORKSPACE_B, name: "Beta", role: "owner" },
+            { workspace_id: WORKSPACE_A, name: "Alpha", role: "owner" },
           ],
         } as never;
+      }
+      if (req.resource === "account_agents" || req.resource === "roster") {
+        // Beta is first but its only automatic binding belongs to a removed agent.
+        if (req.resource === "roster") await releaseRoster.promise;
+        return { agents: [
+          {
+            principal_id: activeId, owner_user_id: OWNER_ID, transport: "local",
+            workspaces: [{ workspace_id: WORKSPACE_A }],
+          },
+          {
+            principal_id: retiredId, owner_user_id: OWNER_ID, transport: "local",
+            revoked_at: "2026-12-01", workspaces: [{ workspace_id: WORKSPACE_B }],
+          },
+        ] } as never;
       }
       if (req.resource === "my_owner_control_keys") {
         return { keys: registeredCloudKeys } as never;
@@ -703,6 +859,18 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
       if (req.resource === "my_agent_thread_bindings") {
         return {
           bindings: [
+            ...[WORKSPACE_B, WORKSPACE_A].map((workspace, i) => ({
+              binding_id: "88888888-8888-4888-8888-88888888888" + i,
+              binding_epoch: 1,
+              device_id: hostIdentity.deviceId,
+              device_generation: 1,
+              owner_user_id: OWNER_ID,
+              primary_workspace_id: workspace,
+              principal_id: retiredId,
+              engine_thread_id: "stale-" + i,
+              inbound_policy: "owner_only",
+              revoked_at: null,
+            })),
             {
               binding_id: BINDING_ID,
               binding_epoch: 1,
@@ -710,7 +878,7 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
               device_generation: 1,
               owner_user_id: OWNER_ID,
               primary_workspace_id: WORKSPACE_A,
-              principal_id: "55555555-5555-4555-8555-555555555555",
+              principal_id: activeId,
               engine_thread_id: "thread-stock-1",
               inbound_policy: "owner_only",
               revoked_at: null,
@@ -908,7 +1076,7 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
                 data: {
                   status: 200,
                   headers: [["content-type", "application/json"]],
-                  body: JSON.stringify({ ticket: "ws-ticket-ok" }),
+                  body: JSON.stringify({ authenticated: path === "/api/auth/session" }),
                 },
               });
             }
@@ -999,6 +1167,22 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
   await host.initialize();
   await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
 
+  if (mode === "restored") {
+    const pairing = createStockPairing(host.config, host.controlKeys, host.connection, {
+      clientKind: "mobile",
+      cryptoProvider: host.controlKeys.getCryptoProvider(),
+      pqProvider: mobilePq,
+      hybridKeyAdapter: createMobileStockHybridKeyAdapter(host.controlKeys, API_URL),
+    });
+    assert.equal((await pairing.ensureKey(host.accounts.pinContext()!)).kind, "ready");
+  }
+  const wait = host.waitForWorkspaceLoad.bind(host);
+  t.mock.method(host, "waitForWorkspaceLoad", (signal?: AbortSignal) => {
+    const pending = wait(signal);
+    enrolling.resolve({ pending });
+    return pending;
+  });
+
   const registry = createStockRemoteRegistry();
   const stockFetch = createRemoteOnlyStockFetch(registry);
   const stockSocket = createRemoteOnlyStockSocket(registry);
@@ -1021,10 +1205,22 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
         resolveReady();
       }
     });
+    t.after(() => {
+      clearTimeout(timer);
+      unsub();
+    });
   });
 
+  const delivery: string[] = [];
   const controller = startMobileStockDirectory({
     host,
+    installThreadOutboxDelivery: () => {
+      delivery.push("start");
+      return () => {
+        delivery.push("stop");
+        throw new Error("Simulated worker cleanup failure");
+      };
+    },
     pqProvider: mobilePq,
     webSocketFactory: () => new FakeRelaySocket(),
     fetchFn: mockRelayFetch,
@@ -1032,11 +1228,43 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
     registry,
     onStatusChange: (status) => {
       lastStatus = status;
+      if (status.pairedCount > 0) firstDirectory.resolve(status);
     },
   });
   t.after(() => controller.stop());
 
+  // An account-level hint never authorizes a registered thread. Wait until the
+  // workspace roster arrives, then connect without tapping or a manual refresh.
+  if (mode === "restored") {
+    const beforeRoster = await Promise.race([firstDirectory.promise, envReady.then(() => null)]);
+    assert.ok(beforeRoster);
+    assert.deepEqual(beforeRoster.threads, []);
+  } else {
+    const attempt = await Promise.race([enrolling.promise, envReady]);
+    assert.ok(attempt);
+    assert.deepEqual(commandCalls, [], "enrollment must not invalidate a delayed roster");
+    if (mode === "cancel") {
+      controller.suspendForSignOut();
+      await assert.rejects(attempt.pending, { code: "stale_context" });
+      releaseRoster.resolve();
+      await host.signOut();
+      assert.deepEqual(commandCalls, []);
+      assert.deepEqual(delivery, []);
+      assert.deepEqual(registry.remoteStockEnvironments(), []);
+      return;
+    }
+  }
+  assert.deepEqual(host.controller.getState().roster, []);
+  assert.deepEqual(registry.remoteStockEnvironments(), []);
+  assert.equal(latestEnvCount, 0);
+  assert.deepEqual(delivery, []);
+  releaseRoster.resolve();
   await envReady;
+  assert.deepEqual(commandCalls, ["register_owner_control_key"]);
+  assert.deepEqual(delivery, ["start"]);
+  assert.equal(host.getAuthStateSnapshot().activeWorkspaceId, WORKSPACE_A);
+  assert.equal(host.rememberedWorkspaceId(), null, "a first-run hint is not an explicit choice");
+  assert.deepEqual(registry.remoteStockEnvironments().map((row) => row.threadId), ["thread-stock-1"]);
 
   // Verify account_auto mobile enrollment happened with client_kind: "mobile" and account_trust: true!
   assert.equal(enrolledClientKind, "mobile");
@@ -1046,17 +1274,24 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
   assert.equal(env.label, "Mac mini v0.3.28");
   assert.ok(env.httpOrigin.endsWith(".stock.invalid"));
 
-  // 4. Perform real PQ E2EE v2 tunneled HTTP descriptor & authenticated ticket fetches!
+  // The stock tunnel allows session reads, but never a separate T3 socket ticket POST.
   const descRes = await stockFetch(`${env.httpOrigin}/.well-known/t3/environment`);
   assert.equal(descRes.status, 200);
   const descJson = (await descRes.json()) as { environmentId: string; label: string };
   assert.equal(descJson.label, "Mac mini v0.3.28");
 
-  const ticketRes = await stockFetch(`${env.httpOrigin}/api/auth/websocket-ticket/rpc`, {
+  await assert.rejects(
+    () => stockFetch(`${env.httpOrigin}/api/auth/websocket-ticket/rpc`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.marker}` },
+    }),
+    /stock environment is unavailable/i,
+  );
+  const sessionRes = await stockFetch(`${env.httpOrigin}/api/auth/session`, {
     headers: { authorization: `Bearer ${env.marker}` },
   });
-  assert.equal(ticketRes.status, 200);
-  assert.deepEqual(await ticketRes.json(), { ticket: "ws-ticket-ok" });
+  assert.equal(sessionRes.status, 200);
+  assert.deepEqual(await sessionRes.json(), { authenticated: true });
 
   // 5. Open tunneled stock RPC WebSocket and complete an encrypted RPC round-trip!
   const ws = stockSocket(env.socketUrl, {
@@ -1078,6 +1313,8 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
   assert.ok(wireFramesCount >= 4, "expected encrypted v2 handshake + application frames on wire");
 
   const status = lastStatus as MobileStockDirectoryStatus;
+  assert.equal(status.devices[0]?.activeBindings, 1);
+  assert.deepEqual(status.threads.map((row) => row.threadId), ["thread-stock-1"]);
   const binding = status.threads[0]!;
   assert.equal(binding.threadId, "thread-stock-1");
   assert.deepEqual(threadDestination(binding, status.scopeKey, status, registry.remoteStockEnvironments()), {
@@ -1091,6 +1328,7 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
     wsClosed = true;
   });
   await host.selectWorkspace(WORKSPACE_B);
+  assert.deepEqual(delivery, ["start", "stop"]);
   assert.deepEqual(registry.remoteStockEnvironments(), []);
   assert.equal(threadDestination(binding, status.scopeKey, status, registry.remoteStockEnvironments()), null);
   assert.equal(wsClosed, true, "workspace switch must synchronously close active stockSocket");
@@ -1102,7 +1340,7 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
     () => stockFetch(`${env.httpOrigin}/.well-known/t3/environment`),
     /stock environment is unavailable/i,
   );
-});
+}
 
 test("Slice 1B pre-security review regression 1: clearAccount wipes hybrid ML-DSA-65 chunks + account pins, and unadopted/stale candidates are disposed", async () => {
   const { mod, keys } = createMockSwiftCryptoKitModule();
@@ -1340,6 +1578,13 @@ test("Slice 1B pre-security review regression 2: suspendForSignOut blocks late p
       if (req.resource === "my_owner_control_keys") {
         return { keys: registeredKeysB } as never;
       }
+      if (req.resource === "roster") {
+        return { agents: [{
+          principal_id: "55555555-5555-4555-8555-555555555555",
+          owner_user_id: OWNER_B,
+          transport: "local",
+        }] } as never;
+      }
       if (req.resource === "my_host_devices") {
         if (blockSlowDevicesPoll) {
           slowDevicesPollStarted();
@@ -1448,8 +1693,15 @@ test("Slice 1B pre-security review regression 2: suspendForSignOut blocks late p
   await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
 
   const registry = createStockRemoteRegistry();
+  const delivery: string[] = [];
   const controller = startMobileStockDirectory({
     host,
+    installThreadOutboxDelivery: () => {
+      delivery.push("start");
+      return () => {
+        delivery.push("stop");
+      };
+    },
     pqProvider: mobilePq,
     webSocketFactory: () => {
       throw new Error("socket should not open during directory race test");
@@ -1475,6 +1727,7 @@ test("Slice 1B pre-security review regression 2: suspendForSignOut blocks late p
   controller.suspendForSignOut();
   releaseSlowDevicesPoll();
   await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(delivery, [], "a late poll after sign-out must not start delivery");
   assert.deepEqual(
     registry.remoteStockEnvironments(),
     [],
@@ -1496,6 +1749,10 @@ test("Slice 1B pre-security review regression 2: suspendForSignOut blocks late p
   controller.resumeIfSignedIn();
   await recovered;
   assert.equal(registry.remoteStockEnvironments()[0]?.label, "Host B");
+  assert.deepEqual(delivery, ["start"]);
+  controller.suspendForSignOut();
+  controller.stop();
+  assert.deepEqual(delivery, ["start", "stop"]);
 });
 
 test("Slice 1B pre-security review regression 3: remoteStockFetch enforces post-registration isCurrent(connection) fence with zero HTTP invokes", async () => {

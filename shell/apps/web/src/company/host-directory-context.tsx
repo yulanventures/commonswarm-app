@@ -1,15 +1,16 @@
 import { createContext, useContext, type ReactElement, type ReactNode } from "react";
-import type { AgentRemovalQuestion } from "../../../../packages/runtime/src/index.ts";
+import type { AgentRemovalQuestion, AgentStatusIndicator } from "../../../../packages/runtime/src/index.ts";
 import type { NavMenuActionId, NavMenuItem, NavMenuPlace } from "../shell/nav-menus.ts";
 import type { OwnerHostDirectorySnapshot } from "./host-directory-view.ts";
 
 export type CompanySettingsSectionId = "workspace" | "accounts" | "hosts" | "local-providers" | "control-keys" | "debug";
 
 export interface CompanyShellDialogActions {
-  readonly openNewAgent: () => void;
-  readonly openExistingAgent: () => void;
+  readonly openNewAgent?: () => void;
   readonly openInvitePerson: () => void;
-  readonly openDirectAgent: (principalId: string) => void;
+  readonly agentStatusFor: (principalId: string) => AgentStatusIndicator | null;
+  readonly openThreadFor: (principalId: string) => (() => void) | null;
+  readonly channelOnly: (principalId: string) => boolean;
   readonly openSettingsSection?: (section: CompanySettingsSectionId) => void;
   /** Cloud-first rename that also syncs a bound live engine thread title when present. */
   readonly renameAgent?: (principalId: string, name: string) => Promise<void>;

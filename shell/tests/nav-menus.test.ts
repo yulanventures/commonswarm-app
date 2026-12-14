@@ -8,7 +8,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   NAV_DESTINATION_PATHS,
-  agentMenu,
   channelMenu,
   destinationMenu,
   groupMenu,
@@ -17,7 +16,6 @@ import {
   navDestinationLink,
   navMenuActionIds,
   personMenu,
-  type AgentMenuInput,
   type ChannelMenuInput,
   type NavMenuItem,
 } from "../apps/web/src/shell/nav-menus.ts";
@@ -33,28 +31,6 @@ function channel(over: Partial<ChannelMenuInput> = {}): ChannelMenuInput {
     unreadCount: 0,
     canManage: true,
     can: ALL_CHANNEL_ACTIONS,
-    ...over,
-  };
-}
-
-const ALL_AGENT_ACTIONS = {
-  openDm: true,
-  markRead: true,
-  rename: true,
-  filterHost: true,
-  settings: true,
-  remove: true,
-} as const;
-
-function agent(over: Partial<AgentMenuInput> = {}): AgentMenuInput {
-  return {
-    unreadCount: 0,
-    hostBound: true,
-    hostLabel: "Mac mini",
-    threadId: "thread-1",
-    mayManage: true,
-    filteredToHost: false,
-    can: ALL_AGENT_ACTIONS,
     ...over,
   };
 }
@@ -123,48 +99,6 @@ test("a channel with no handlers offers only Open and Copy", () => {
   assert.deepEqual(navMenuActionIds(items), ["open", "copy-name", "copy-id"]);
 });
 
-test("a host-bound agent offers its thread, its DM, its host filter and removal", () => {
-  const items = agentMenu(agent({ unreadCount: 1 }));
-  assert.deepEqual(labels(items), [
-    "Open agent",
-    "Open DM",
-    "Mark read",
-    "Rename agent",
-    "Filter by Mac mini",
-    "Copy",
-    "Show in Agents",
-    "Remove from workspace",
-  ]);
-  assert.deepEqual(labels(find(items, "copy")?.children ?? []), ["Link", "Name", "Agent ID", "Thread ID"]);
-  assert.equal(find(items, "remove")?.destructive, true);
-  assert.equal(find(items, "settings")?.separatorBefore, true);
-  assert.equal(find(items, "remove")?.separatorBefore, undefined);
-});
-
-test("an agent with no host thread has no DM entry, host filter or thread id", () => {
-  const items = agentMenu(agent({ hostBound: false, hostLabel: null, threadId: null }));
-  assert.deepEqual(navMenuActionIds(items), ["open", "mark-read", "rename", "copy-link", "copy-name", "copy-id", "settings", "remove"]);
-  assert.equal(find(items, "mark-read")?.disabled, true);
-});
-
-test("an agent the reader may not manage cannot be renamed or removed", () => {
-  const items = agentMenu(agent({ mayManage: false }));
-  assert.equal(find(items, "rename"), undefined);
-  assert.equal(find(items, "remove"), undefined);
-  assert.equal(find(items, "settings")?.label, "Show in Agents");
-});
-
-test("the host filter is not offered when the list is already narrowed to that host", () => {
-  assert.equal(find(agentMenu(agent({ filteredToHost: true })), "filter-host"), undefined);
-  assert.equal(find(agentMenu(agent({ hostLabel: null })), "filter-host"), undefined);
-});
-
-test("Remove starts its own group when there is no Agents page entry", () => {
-  const items = agentMenu(agent({ can: { ...ALL_AGENT_ACTIONS, settings: false } }));
-  assert.equal(find(items, "settings"), undefined);
-  assert.equal(find(items, "remove")?.separatorBefore, true);
-});
-
 test("a person opens a DM and copies only what is known about them", () => {
   const full = personMenu({ unreadCount: 2, email: "sam@example.com", userId: "user-sam", can: { markRead: true } });
   assert.deepEqual(labels(full), ["Open DM", "Mark read", "Copy"]);
@@ -199,7 +133,6 @@ test("every menu item has a label, and no id repeats within one menu", () => {
     destinationMenu({ canCopyLink: true }),
     channelMenu(channel({ isPrivate: true, unreadCount: 1 })),
     channelMenu(channel({ isGeneral: true })),
-    agentMenu(agent({ unreadCount: 1 })),
     personMenu({ unreadCount: 1, email: "sam@example.com", userId: "user-sam", can: { markRead: true } }),
     groupMenu({ unreadCount: 1, can: { markRead: true } }),
     hostMenu({ canRemove: true }),
@@ -220,7 +153,7 @@ test("every menu item has a label, and no id repeats within one menu", () => {
 test("a destination link uses the page's own origin in a browser and the web address on Desktop", () => {
   assert.equal(
     navDestinationLink("/company/brain", { protocol: "https:", origin: "https://commonswarm.com" }, "/app/"),
-    "https://commonswarm.com/app/company/brain",
+    "https://commonswarm.com/app/#/company/brain",
   );
   assert.equal(
     navDestinationLink("usage", { protocol: "http:", origin: "http://localhost:5173" }),
@@ -229,16 +162,16 @@ test("a destination link uses the page's own origin in a browser and the web add
   // Desktop serves the app from a private scheme nobody else can open.
   assert.equal(
     navDestinationLink("/settings/workspace", { protocol: "app:", origin: "app://commonswarm" }),
-    "https://commonswarm.com/app/settings/workspace",
+    "https://commonswarm.com/app/#/settings/workspace",
   );
-  assert.equal(navDestinationLink("/company/files", null), "https://commonswarm.com/app/company/files");
+  assert.equal(navDestinationLink("/company/files", null), "https://commonswarm.com/app/#/company/files");
   assert.equal(
     navAgentLink("c1111111-1111-4111-8111-111111111111", { protocol: "https:", origin: "https://commonswarm.com" }, "/app/"),
-    "https://commonswarm.com/app/company/roster?agent=c1111111-1111-4111-8111-111111111111",
+    "https://commonswarm.com/app/#/company/roster?agent=c1111111-1111-4111-8111-111111111111",
   );
   assert.equal(
     navAgentLink("c1111111-1111-4111-8111-111111111111", { protocol: "app:", origin: "app://commonswarm" }),
-    "https://commonswarm.com/app/company/roster?agent=c1111111-1111-4111-8111-111111111111",
+    "https://commonswarm.com/app/#/company/roster?agent=c1111111-1111-4111-8111-111111111111",
   );
   assert.equal(navAgentLink("   ", null), null);
 });

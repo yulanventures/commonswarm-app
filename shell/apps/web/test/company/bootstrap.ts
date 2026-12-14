@@ -104,6 +104,7 @@ function switchFixtureAccountSameWorkspace(options?: { readonly holdDirectory?: 
         ? { ...state.activeAccount, loginId: secondLoginId, userId: secondOwnerId, label: "Account B" }
         : null,
       activeWorkspaceId: sharedWorkspaceId,
+      roster: state.roster.map((row) => row.principalId === builderId ? { ...row, ownerUserId: secondOwnerId } : row),
     });
   });
   for (const notify of accountListeners) notify();
@@ -275,6 +276,9 @@ function setFixtureHostDirectory(mode: boolean | "unpaired-only" | "mixed" | "co
 export function setChannelMessage(body: string, scope: "current" | "foreign", privateChannel: boolean | "general" = false) {
   const seed = SEED_STATE.signals[0]!;
   flushSync(() => patch({
+    // Exercise the private channel's cross-owner mention and receipt boundary.
+    roster: SEED_STATE.roster.map((agent) => privateChannel === true && agent.principalId === "a-ops"
+      ? { ...agent, ownerUserId: "u-dev" } : agent),
     signals: [{
       ...seed,
       id: "channel-witness",
@@ -284,6 +288,7 @@ export function setChannelMessage(body: string, scope: "current" | "foreign", pr
       mentions: [
         { kind: "agent", id: "a-builder", source: "author" },
         { kind: "agent", id: "a-reviewer", source: "author" },
+        { kind: "agent", id: "a-ops", source: "author" },
         { kind: "user", id: "foreign-person", source: "author" },
       ],
     }],
@@ -440,14 +445,20 @@ export async function bootstrapWebShell() {
   let throwRefresh = false;
   let localSync: Promise<void> | undefined;
   if (cold === "signed-out") patch({ activeAccount: null, accounts: [] });
-  if (cold === "remote" || cold === "held" || cold === "unbound") {
+  if (cold === "remote" || cold === "held" || cold === "unbound" || cold === "stale") {
     setFixtureHostDirectory("mixed");
     const initial = directoryFixture!;
     const builder = initial.bindings[0]!;
     const scout = initial.bindings[2]!;
+    const all = state.roster;
+    const setBuilderActive = (active: boolean) => flushSync(() => patch({
+      roster: active ? all : all.filter((agent) => agent.principalId !== builder.principal_id),
+    }));
+    if (cold === "stale") setBuilderActive(false);
     directoryFixture = { ...initial, bindings: cold === "unbound" ? [scout] : [builder] };
     holdFixtureDirectoryReads();
     Object.assign(window, {
+      setBuilderActive,
       holdRefresh(outcome: "keep" | "revoke" | "error" | "throw" = "keep") {
         holdFixtureDirectoryReads();
         failRefresh = outcome === "error";
@@ -471,7 +482,7 @@ export async function bootstrapWebShell() {
     // The platform opens the relay automatically. Hold the first registration until the test releases it.
     StockRelayConnection.prototype.connect = () => new Promise((resolve, reject) => {
       Object.assign(window, {
-        connectBuilder: () => resolve({ reference: "fixture", environmentId: location.pathname.split("/")[1]! }),
+        connectBuilder: () => resolve({ reference: "fixture", environmentId: "stock-" + builder.binding_id + "-1-1" }),
         failRelay: () => reject(new Error("Relay unavailable")),
       });
     });
@@ -678,15 +689,6 @@ export async function bootstrapWebShell() {
         refreshOverview: async () => {},
         refreshPeople: async () => {},
         inviteMember: async () => {},
-        beginAgentAdd: () => ({
-          list: async () => cold === "held" || cold === "unbound"
-            ? [{ id: "a-helper", name: "Helper", transport: "hosted_mcp", model: null, revokedAt: null, workspaces: [] }]
-            : [],
-          add: async () => {},
-        }),
-        beginAgentConnect: () => ({
-          open: async () => ({ status: "refused" as const, reason: "Fixture connect refused." }),
-        }),
         markActiveRead: async () => {},
         setChannelStarred: async (channelId: string, starred: boolean) => {
           menuCalls.push(["star", channelId, starred]);

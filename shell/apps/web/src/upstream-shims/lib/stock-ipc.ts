@@ -1,6 +1,10 @@
 import { previewRegistrations } from "./stock-stream";
 import type * as Socket from "effect/socket/Socket";
-import { remoteStockEnvironments, type RemoteStockEnvironment } from "./stock-remote";
+import {
+  remoteStockEnvironments,
+  scopedStockAssetUrl as remoteAssetUrl,
+  type RemoteStockEnvironment,
+} from "../../../../../packages/session-client/src/stock-remote-registry.ts";
 import { stockRecord } from "../../../../../packages/contracts/src/stock-scope.ts";
 import {
   REMOTE_SOCKET_MAX_INBOUND_QUEUED,
@@ -86,6 +90,7 @@ interface PreopenedSocketEntry {
 }
 
 interface Registration {
+  readonly channelWakeOnly?: true;
   readonly previewKey?: string;
   readonly reference: string;
   readonly environmentId: string;
@@ -99,6 +104,7 @@ export interface StockSeatRegistration {
 }
 
 export interface LocalStockEnvironment {
+  readonly channelWakeOnly?: true;
   readonly previewKey?: string;
   readonly kind: "seat" | "host";
   readonly seatId: string;
@@ -137,7 +143,7 @@ type Reply<T> = { ok: true; data: T } | { ok: false };
 type StockEvent = { id: string; kind: "open" | "close" | "message" | "reset"; frame?: string; reconnect?: boolean };
 interface StockIpc {
   register(input: { seatId: string; threadId: string; foreground?: boolean } | { scope: "host" }): Promise<Reply<Registration>>;
-  release(input: { reference: string }): Promise<Reply<void>>;
+  release(input: { reference: string; foregroundOnly?: true }): Promise<Reply<void>>;
   http(input: unknown): Promise<Reply<{ status: number; headers: [string, string][]; body: string }>>;
   cancel(input: unknown): Promise<Reply<void>>;
   open(input: unknown): Promise<Reply<{ id: string }>>;
@@ -204,6 +210,7 @@ function entryKey(entry: Pick<LocalStockEnvironment, "kind" | "seatId" | "thread
 let activeScopeKey = "";
 let prewarmGeneration = 0;
 const desiredEntries = new Map<string, DesiredEntry>();
+let pooledSeatKeys = new Set<string>();
 const byKey = new Map<string, LocalStockEnvironment>();
 const byReference = new Map<string, LocalStockEnvironment>();
 const byEnvironmentId = new Map<string, LocalStockEnvironment>();
@@ -219,6 +226,7 @@ const socketListeners = new Map<
 
 let foregroundKey: string | undefined;
 let localSnapshot: readonly LocalStockEnvironment[] = [];
+let threadSnapshot: readonly LocalStockEnvironment[] = [];
 let eventSource: StockIpc | undefined;
 let onEventCleanup: (() => void) | undefined;
 const changes = new Set<() => void>();
@@ -228,7 +236,10 @@ let originalPushState: History["pushState"] | undefined;
 let originalReplaceState: History["replaceState"] | undefined;
 
 function publish(): void {
-  localSnapshot = Object.freeze([...byKey.values()]);
+  const next = [...byKey.values()];
+  if (localSnapshot.length === next.length && next.every((entry, i) => entry === localSnapshot[i])) return;
+  localSnapshot = Object.freeze(next);
+  threadSnapshot = Object.freeze(next.filter((entry) => !entry.channelWakeOnly));
   for (const notify of changes) notify();
 }
 
@@ -524,7 +535,11 @@ function putIndexed(entry: LocalStockEnvironment): void {
     if (previous.reference !== entry.reference) {
       clearPrefetchForReference(previous.reference);
     }
-    removeIndexed(previous);
+    // Updating foreground or label must preserve the catalog's insertion order.
+    if (previous.reference !== entry.reference || previous.environmentId !== entry.environmentId ||
+        previous.previewKey !== entry.previewKey) {
+      removeIndexed(previous);
+    }
   }
   byKey.set(key, entry);
   byReference.set(entry.reference, entry);
@@ -567,13 +582,13 @@ function pruneStaleRegistrations(): boolean {
   return changed;
 }
 
-function updateForegroundFlags(nextForegroundKey: string | undefined): void {
+function updateForegroundFlags(nextForegroundKey: string | undefined, pending = false): void {
   foregroundKey = nextForegroundKey;
   for (const desired of desiredEntries.values()) {
     desired.foreground = desired.key === nextForegroundKey;
   }
   for (const [key, entry] of [...byKey.entries()]) {
-    const shouldBeForeground = key === nextForegroundKey;
+    const shouldBeForeground = !pending && key === nextForegroundKey;
     if (entry.foreground !== shouldBeForeground) {
       putIndexed({ ...entry, foreground: shouldBeForeground });
     }
@@ -594,6 +609,7 @@ function clearAllRegistrations(clearDesired: boolean, sendRemoteClose = false): 
   bySocketUrl.clear();
   pendingByKey.clear();
   if (clearDesired) {
+    pooledSeatKeys.clear();
     desiredEntries.clear();
     foregroundKey = undefined;
   }
@@ -640,7 +656,7 @@ function foregroundRegistration(): LocalStockEnvironment | undefined {
   pruneStaleRegistrations();
   if (!foregroundKey) return undefined;
   const entry = byKey.get(foregroundKey);
-  return isEntryLive(entry) ? entry : undefined;
+  return isEntryLive(entry) && entry.foreground ? entry : undefined;
 }
 
 function hasForegroundSeatActiveOrPending(): boolean {
@@ -700,6 +716,7 @@ function restoreHistoryRoutePatch(): void {
 export function setStockContextScopeKey(nextScopeKey: string): void {
   if (activeScopeKey === nextScopeKey) return;
   activeScopeKey = nextScopeKey;
+  pooledSeatKeys.clear();
   clearAllPrefetches();
   if (!activeScopeKey) {
     releaseAllLocalStockSeats();
@@ -733,7 +750,7 @@ function registerDesired(desired: DesiredEntry, force = false): Promise<LocalSto
         ? { seatId: desired.seatId, threadId: desired.threadId }
         : { seatId: desired.seatId, threadId: desired.threadId, foreground: false };
 
-  const request = bridge.register(payload).then((response): LocalStockEnvironment | null => {
+  const request: Promise<LocalStockEnvironment | null> = bridge.register(payload).then((response): LocalStockEnvironment | null => {
     if (!response.ok) return null;
     if (
       eventSource !== bridge ||
@@ -741,6 +758,19 @@ function registerDesired(desired: DesiredEntry, force = false): Promise<LocalSto
       !isDesiredEligible(desired)
     ) {
       void bridge.release({ reference: response.data.reference }).catch(() => {});
+      return null;
+    }
+    const currentRequest = pendingByKey.get(desired.key);
+    if (currentRequest !== request) {
+      // A newer request may adopt this same main-process reference. Never replace
+      // its registration or release its socket when a superseded reply lands late.
+      const discard = () => {
+        if (!byReference.has(response.data.reference)) {
+          void bridge.release({ reference: response.data.reference }).catch(() => {});
+        }
+      };
+      if (currentRequest) void currentRequest.then(discard);
+      else discard();
       return null;
     }
     const environmentId = response.data.environmentId;
@@ -763,6 +793,7 @@ function registerDesired(desired: DesiredEntry, force = false): Promise<LocalSto
         }
       : {
           kind: "seat",
+          ...(response.data.channelWakeOnly ? { channelWakeOnly: true as const } : {}),
           ...(response.data.previewKey ? { previewKey: response.data.previewKey } : {}),
           seatId: desired.seatId,
           threadId: desired.threadId,
@@ -775,12 +806,14 @@ function registerDesired(desired: DesiredEntry, force = false): Promise<LocalSto
           marker: `${PRIMARY_BEARER_MARKER}:${reference}`,
           foreground: foregroundKey === desired.key,
         };
+    const previous = byKey.get(desired.key);
+    const reused = previous?.reference === reference && previous.environmentId === environmentId;
     putIndexed(entry);
     if (desired.foreground) {
-      updateForegroundFlags(desired.key);
+      updateForegroundFlags(entry.channelWakeOnly ? undefined : desired.key);
     }
     const publishedEntry = byKey.get(desired.key) ?? entry;
-    if (publishedEntry.kind === "seat" && isEntryLive(publishedEntry)) {
+    if (!reused && !publishedEntry.channelWakeOnly && publishedEntry.kind === "seat" && isEntryLive(publishedEntry)) {
       warmRegistrationResources(bridge, publishedEntry);
     }
     publish();
@@ -788,9 +821,14 @@ function registerDesired(desired: DesiredEntry, force = false): Promise<LocalSto
   }).catch(() => null);
 
   pendingByKey.set(desired.key, request);
-  void request.finally(() => {
+  void request.then((result) => {
     if (pendingByKey.get(desired.key) === request) {
       pendingByKey.delete(desired.key);
+      // A denied promotion cannot leave the old admission on stage. Only the latest
+      // attempt may evict, even if the user has already returned to this same seat.
+      if (!result && force && desiredEntries.get(desired.key) === desired) {
+        releaseEntryByKey(desired.key);
+      }
     }
   });
   return request;
@@ -820,21 +858,27 @@ export function readStockEnvironmentKind(): "seat" | "host" | undefined {
   return foregroundRegistration()?.kind;
 }
 
-export function readLocalStockEnvironments(): readonly LocalStockEnvironment[] {
+/** Include the broker's local-only channel decision for roster labels. */
+export function readLocalStockBindings(): readonly LocalStockEnvironment[] {
   pruneStaleRegistrations();
   return localSnapshot;
+}
+
+export function readLocalStockEnvironments(): readonly LocalStockEnvironment[] {
+  pruneStaleRegistrations();
+  return threadSnapshot;
 }
 
 export function readStockEnvironmentForSeat(seatId: string, threadId: string): string | undefined {
   pruneStaleRegistrations();
   const entry = byKey.get(seatKey(seatId, threadId));
-  return isEntryLive(entry) ? entry.environmentId : undefined;
+  return isEntryLive(entry) && !entry.channelWakeOnly ? entry.environmentId : undefined;
 }
 
 export function readStockMarkerForEnvironment(environmentId: string): string | null {
   pruneStaleRegistrations();
   const entry = byEnvironmentId.get(environmentId);
-  return isEntryLive(entry) ? entry.marker : null;
+  return isEntryLive(entry) && !entry.channelWakeOnly ? entry.marker : null;
 }
 
 export function subscribeStockEnvironment(notify: () => void) {
@@ -844,11 +888,26 @@ export function subscribeStockEnvironment(notify: () => void) {
 
 export function releaseStockSeat(target?: string): void {
   if (target === undefined) {
-    if (foregroundKey) {
-      releaseEntryByKey(foregroundKey, true);
-    } else {
+    const key = foregroundKey;
+    if (!key) return;
+    const current = byKey.get(key);
+    const bridge = ipc();
+    if (bridge && bridge === eventSource && pooledSeatKeys.has(key) &&
+        isEntryLive(current) && current.kind === "seat") {
+      // A channel or another agent ends the current connector grant. Keep the seat's
+      // independent sidebar subscription until it leaves this scope's writable pool.
+      updateForegroundFlags(undefined);
+      const evictIfUnconfirmed = () => {
+        if (byKey.get(key)?.reference === current.reference && foregroundKey !== key) {
+          releaseEntryByKey(key);
+        }
+      };
+      void bridge.release({ reference: current.reference, foregroundOnly: true })
+        .then((reply) => { if (!reply.ok) evictIfUnconfirmed(); }, evictIfUnconfirmed);
       publish();
+      return;
     }
+    releaseEntryByKey(key);
     return;
   }
 
@@ -900,12 +959,22 @@ export async function registerLocalStockSeat(
 
   const key = seatKey(seatId, threadId);
   const foreground = options?.foreground === true;
+  if (foreground && byKey.get(key)?.channelWakeOnly) return null;
   const existingDesired = desiredEntries.get(key);
-  const wasForeground = Boolean(byKey.get(key)?.foreground);
+  const wasForeground = foregroundKey === key && (Boolean(byKey.get(key)?.foreground) || pendingByKey.has(key));
   const label = options?.label ?? existingDesired?.label ?? "Local";
 
-  if (foreground) {
-    updateForegroundFlags(key);
+  const needsPromotion = foreground && !wasForeground;
+  if (needsPromotion) {
+    // Reserve the slot before main has to evict a random warm seat for an off-pool click.
+    if (!existingDesired && !pooledSeatKeys.has(key) && pooledSeatKeys.size === MAX_LOCAL_POOLED_SEATS) {
+      const tail = [...pooledSeatKeys].at(-1);
+      if (tail) {
+        pooledSeatKeys.delete(tail);
+        releaseEntryByKey(tail, false);
+      }
+    }
+    updateForegroundFlags(key, true);
   }
   const desired: DesiredEntry =
     existingDesired?.kind === "seat" && existingDesired.scopeKey === scopeKey
@@ -916,8 +985,7 @@ export async function registerLocalStockSeat(
       : { kind: "seat", key, seatId, threadId, scopeKey, label, foreground };
   desiredEntries.set(key, desired);
 
-  const needsPromotion = foreground && !wasForeground;
-  if (foreground) publish();
+  if (needsPromotion) publish();
   return await registerDesired(desired, needsPromotion);
 }
 
@@ -932,10 +1000,16 @@ export async function syncLocalStockSeats(
   pruneStaleRegistrations();
 
   const bounded = seats.slice(0, MAX_LOCAL_POOLED_SEATS);
-  const nextKeys = new Set(bounded.map((seat) => seatKey(seat.seatId, seat.threadId)));
+  // A selected seat outside the writable pool (including a read-only channel seat)
+  // still consumes one of Desktop's 16 slots. Host fallback has its own slot.
+  if (bounded.length === MAX_LOCAL_POOLED_SEATS && foregroundKey && foregroundKey !== HOST_KEY &&
+      !bounded.some((seat) => seatKey(seat.seatId, seat.threadId) === foregroundKey)) {
+    bounded.pop();
+  }
+  pooledSeatKeys = new Set(bounded.map((seat) => seatKey(seat.seatId, seat.threadId)));
 
   for (const [key, desired] of [...desiredEntries.entries()]) {
-    if (desired.kind === "seat" && !nextKeys.has(key) && key !== foregroundKey) {
+    if (desired.kind === "seat" && !pooledSeatKeys.has(key) && key !== foregroundKey) {
       releaseEntryByKey(key, false);
     }
   }
@@ -945,7 +1019,7 @@ export async function syncLocalStockSeats(
     bounded.map((seat) =>
       registerLocalStockSeat(seat.seatId, seat.threadId, {
         ...(seat.label !== undefined ? { label: seat.label } : {}),
-        foreground: seatKey(seat.seatId, seat.threadId) === foregroundKey,
+        foreground: false,
         scopeKey,
       }),
     ),
@@ -1245,6 +1319,22 @@ export const stockFetch: typeof globalThis.fetch = async (input, init) => {
   ensureEventBridge(bridge);
   return localHttpFetch(bridge, current, request, url);
 };
+
+/** Desktop grants still belong to the app protocol when a seat uses a pooled RPC origin. */
+export function scopedStockAssetUrl(httpBaseUrl: string, relativeUrl: string): string | null | undefined {
+  const origin = httpBaseUrl.replace(/\/$/, "");
+  const local = readLocalStockEnvironments().some((entry) =>
+    entry.kind === "seat" && entry.httpOrigin === origin);
+  if (!local) {
+    // A stale local origin cannot fall through to the stock URL resolver.
+    return /^https:\/\/scoped-[a-f0-9]{36}\.stock\.invalid$/.test(origin)
+      ? null
+      : remoteAssetUrl(httpBaseUrl, relativeUrl);
+  }
+  if (stockHttpOrigin() !== APP_ORIGIN ||
+      !/^\/api\/(?:assets\/scoped|attachments\/upload)\/[a-f0-9-]{36}$/.test(relativeUrl)) return null;
+  return stockHttpOrigin() + relativeUrl;
+}
 
 export function uploadScopedStockAsset(input: {
   readonly url: string;

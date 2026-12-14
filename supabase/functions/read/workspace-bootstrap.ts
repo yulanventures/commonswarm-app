@@ -53,6 +53,7 @@ export const WORKSPACE_BOOTSTRAP_AGENT_COLUMNS = Object.freeze([
   "managed_at",
   "transport",
   "turn_only",
+  "is_thread_agent",
 ] as const);
 
 export interface WorkspaceBootstrapReadRequest {
@@ -164,12 +165,19 @@ export async function executeWorkspaceBootstrapRead(
       org_id,
       org_display_name,
       lead_agent_principal_id,
-      channel_creation_policy
+      channel_creation_policy,
+      CASE WHEN ${req.workspace_id === null}::boolean THEN workspace_id IN (
+        SELECT workspace_id FROM swarm_read.my_automatic_thread_workspaces
+      ) ELSE false END AS has_my_thread
     FROM swarm_read.workspaces
     WHERE archived_at IS NULL
     ORDER BY workspace_id ASC
   `;
-  const activeWorkspaces = workspaces.filter((ws: Record<string, unknown>) => !ws.archived_at);
+  // Keep the rail in its original order. With no preference, choose a workspace
+  // only if it uniquely contains the caller's threads. Never return the hint.
+  const mine = workspaces.filter((ws) => !ws.archived_at && ws.has_my_thread === true);
+  const activeWorkspaces = workspaces.filter((ws) => !ws.archived_at)
+    .map(({ has_my_thread: _hint, ...workspace }) => workspace);
   const requestedWs = req.workspace_id !== null
     ? activeWorkspaces.find(
       (ws: Record<string, unknown>) =>
@@ -177,7 +185,8 @@ export async function executeWorkspaceBootstrapRead(
         ws.workspace_id.toLowerCase() === req.workspace_id,
     )
     : undefined;
-  const targetWs = requestedWs ?? activeWorkspaces[0] ?? null;
+  const targetWs = requestedWs ?? (req.workspace_id === null && mine.length === 1 ? mine[0] : null)
+    ?? activeWorkspaces[0] ?? null;
   const targetWorkspaceId =
     targetWs !== null && typeof targetWs.workspace_id === "string"
       ? targetWs.workspace_id.toLowerCase()
@@ -228,7 +237,8 @@ export async function executeWorkspaceBootstrapRead(
       model,
       managed_at,
       transport,
-      turn_only
+      turn_only,
+      is_thread_agent
     FROM swarm_read.agent_principals
     WHERE workspace_id = ${targetWorkspaceId}::uuid
     ORDER BY principal_id ASC

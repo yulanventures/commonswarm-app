@@ -48,7 +48,7 @@ export function SidebarThreadHeader({
   const slots = useCommonSwarmSidebarSlots();
   const resultsVisible = isSearching && searchResultCount > 0;
   const activeResultExists = resultsVisible && activeSearchResultIndex < searchResultCount;
-  const showSearch = Boolean(slots?.hasUpstreamThreads || isSearching);
+  const showSearch = Boolean(slots?.threads.environments.size || isSearching);
 
   const handleNewAgentClick = (event: ReactMouseEvent) => {
     if (triggerCommonSwarmNewAgent()) return;
@@ -63,8 +63,7 @@ export function SidebarThreadHeader({
         className="flex flex-col gap-1.5 px-2 pt-3 pb-1"
       >
         {slots.agentsSectionHeader}
-        {slots.agentsFilterBar ?? null}
-        {showSearch && !slots.hideUpstreamThreads ? (
+        {showSearch ? (
           <div
             data-slot="sidebar-agent-search"
             className="mx-1 flex h-7 min-w-0 items-center gap-1.5 rounded-row border border-hairline bg-subtle/50 px-2 text-xs text-ink-muted transition-colors hover:bg-subtle focus-within:border-ink/25 focus-within:bg-subtle focus-within:text-ink"

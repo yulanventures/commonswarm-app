@@ -17,8 +17,6 @@ import {
   observeLocalStockEnvironments,
   readLocalStockEnvironments,
   readStockMarker,
-  readStockSocketUrl,
-  stockHttpOrigin,
   type LocalStockEnvironment,
 } from "../lib/stock-ipc";
 import { stockEnvironmentCache } from "../lib/stock-cache-fence";
@@ -64,7 +62,7 @@ function localAsBearer(local: LocalStockEnvironment): BearerEnvironmentDescripto
 
 function bearerEnvironments(): readonly BearerEnvironmentDescriptor[] {
   const locals = readLocalStockEnvironments()
-    .filter((entry) => !entry.foreground)
+    .filter((entry) => entry.kind === "seat")
     .map(localAsBearer);
   return [...locals, ...remoteStockEnvironments()];
 }
@@ -75,14 +73,7 @@ function registrationSignature(
 ): string {
   return JSON.stringify([
     hosts.map((host) => [host.id, host.label, host.httpOrigin, host.socketUrl, host.marker]),
-    locals.map((local) => [
-      local.environmentId,
-      local.label,
-      local.foreground,
-      local.foreground ? stockHttpOrigin() : local.httpOrigin,
-      local.foreground ? readStockSocketUrl(local.environmentId) : local.socketUrl,
-      local.marker,
-    ]),
+    locals.map((local) => [local.environmentId, local.label, local.httpOrigin, local.socketUrl, local.marker]),
   ]);
 }
 
@@ -97,11 +88,14 @@ function buildPlatformRegistrations(
     profile: profile(host), credential: credential(host),
   }));
   for (const local of locals) {
-    if (local.foreground) {
+    // The registry tears down a running session when its target type changes. Keep every
+    // seat on its own scoped address throughout selection. Only the threadless host uses
+    // the primary transport. The catalog projects the selected seat for the stock UI.
+    if (local.kind === "host") {
       registrations.unshift(new PrimaryConnectionRegistration({
         target: new PrimaryConnectionTarget({
           environmentId: EnvironmentId.make(local.environmentId), label: local.label,
-          httpBaseUrl: stockHttpOrigin(), wsBaseUrl: readStockSocketUrl(local.environmentId),
+          httpBaseUrl: local.httpOrigin, wsBaseUrl: local.socketUrl,
         }),
       }));
     } else {

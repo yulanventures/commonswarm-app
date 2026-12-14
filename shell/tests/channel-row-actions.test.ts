@@ -341,6 +341,16 @@ test("a row that stands for several conversations names each unread one, so Mark
         last_message_at: "2026-12-07T18:10:00Z",
       },
       {
+        conversation_id: "dm-alex-older",
+        kind: "dm",
+        members: [
+          { kind: "user", id: OWNER, name: "The Owner", left_at: null },
+          { kind: "user", id: PEER, name: "Alex", left_at: null },
+        ],
+        unread_count: 1,
+        last_message_at: "2026-12-07T18:00:00Z",
+      },
+      {
         conversation_id: "dm-agent-a",
         kind: "dm",
         members: [
@@ -373,27 +383,16 @@ test("a row that stands for several conversations names each unread one, so Mark
     ],
     OWNER,
   );
-  const seat = (principalId: string, name: string) => ({
-    principalId,
-    name,
-    ownerUserId: OWNER,
-    model: null,
-    transport: "hosted_mcp" as const,
-    turnOnly: false,
-  });
-  const result = resolveSidebarDirectMessages({
+  const rows = resolveSidebarDirectMessages({
     conversations,
-    roster: [seat("agent-1", "Scout"), seat("agent-2", "Builder")],
     members: [
-      { userId: OWNER, name: "The Owner", role: "owner", revokedAt: null },
-      { userId: PEER, name: "Alex", role: "member", revokedAt: null },
+      { userId: OWNER, displayName: "The Owner", email: null, role: "owner", revokedAt: null },
+      { userId: PEER, displayName: "Alex", email: null, role: "member", revokedAt: null },
     ],
     viewerUserId: OWNER,
   });
-  const rows = [...result.unread, ...result.other];
-  const scout = rows.find((row) => row.principalId === "agent-1");
-  assert.equal(scout?.unreadCount, 4);
-  assert.deepEqual([...(scout?.unreadConversationIds ?? [])].sort(), ["dm-agent-a", "dm-agent-b"]);
-  assert.deepEqual(rows.find((row) => row.principalId === "agent-2")?.unreadConversationIds, []);
-  assert.deepEqual(rows.find((row) => row.userId === PEER)?.unreadConversationIds, ["dm-alex"]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.userId, PEER);
+  assert.equal(rows[0]?.unreadCount, 3);
+  assert.deepEqual(rows[0]?.unreadConversationIds, ["dm-alex", "dm-alex-older"]);
 });

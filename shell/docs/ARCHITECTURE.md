@@ -7,15 +7,41 @@ arriving with little friction.
 
 ## Native agent frontend
 
-Desktop packages the pinned orchestration engine. The CommonSwarm web renderer still owns
-the agent thread route. It consumes native engine projections through the host broker and
-uses mirrored components for the composer surface and controls.
+Desktop and Web mount the pinned T3 router, thread sidebar, chat and composer.
+CommonSwarm adds workspaces, people, channels and an authorized connection for
+each computer. The upstream files remain byte-identical. Use the shims and
+overlay for the integration points below.
 
-The migration target is the pinned web app's `ThreadRouteView` and `ChatView`, including
-`ChatComposer`, plus its Settings routes. The same renderer serves desktop and the web.
-CommonSwarm owns workspace navigation, accounts, channels, seat bindings and host selection.
-Select the environment from the bound device and generation and open the bound engine thread
-inside that workspace.
+- `apps/web/src/shell/agent-threads.ts` joins current workspace members' agent
+  identities to the owner's authorized engine projections. The sidebar keys
+  a thread by computer and engine thread ID. An offline binding can supply a
+  temporary row. A loaded thread stays under T3 triage even when hidden,
+  snoozed, settled or archived. Search, selection, menus and unread state
+  come from T3. Side chats and subagents stay under the parent. Search
+  loads as a sibling and consumes the same thread map, so opening it
+  preserves sidebar state and composer drafts.
+- `packages/runtime/src/sidebar-direct-messages.ts` supplies people and groups
+  to navigation and search. A legacy agent conversation remains in history.
+  A CLI or MCP credential alone provides no private destination.
+- Channel membership uses the workspace principal. The roster exposes
+  `is_thread_agent` so teammates can address a thread without receiving its
+  private address or host. A channel author opens a private thread only for
+  its owner and only when exactly one placement qualifies. Channel-only
+  bindings remain available to channels.
+- The local registration pool keeps sidebar subscriptions and display
+  preferences through ordinary navigation. Leaving a thread ends its
+  foreground connector grant. Changing login, workspace or view generation
+  releases the old scope. Revocation removes the affected registration.
+- The first sign-in enrolls an eligible client even before a second computer
+  exists. Workspace choice follows the current login's authorized saved
+  selection, then the sole workspace with a current owned thread on an
+  automatic host, then the existing workspace order. The server checks host
+  identity, generation and membership. Opening a thread still requires its
+  own verified binding and permission.
+
+Apply the workspace thread view migration before deploying the updated
+workspace bootstrap read. The old read omits the new flag, so clients can
+still use their own validated bindings while the server rolls forward.
 
 | Milestone | Integration boundary | Acceptance |
 |---|---|---|
@@ -158,14 +184,10 @@ account and draws the view (`packages/runtime/src/invitation-review.ts`). The ed
 different envelope for this kind (no workspace, no stream), so it does not go through the
 general transport. The content of the consent is fixed: `docs/slices/invitations.md`.
 
-**Agents.** Who is in a workspace comes from the roster read; what each agent is doing comes
-from the server's home overview (`packages/runtime/src/overview.ts`), which is not a complete
-list and is never used as one. The words on a row are the repository's shared status function,
-`classifySeatStatus` (`src/protocol/seat-status.ts`), fed the way the site feeds it; the work
-class is the server's. The roster record has no state fields, so nothing can read a made-up one.
-The apps an agent can be connected from, their steps and their sentences are the repository's one
-catalog (`src/protocol/agent-hosts.ts`), which the site shows too; the site adds its own fields
-by host id. `docs/slices/slice-3.md` has the rules.
+**Agents.** T3 supplies thread status and provider icons. The workspace
+overview supplies additional activity for the management page. The roster
+defines channel identities and permissions. An incomplete overview cannot
+add or remove a thread.
 
 Before adding a read or a command, find its validator in `supabase/functions` and what the site
 client sends for it, write the body as a pure function, and add it to the contract test. A
@@ -281,8 +303,7 @@ stay on the host.
 The renderer supplies the pinned RPC session interface and RPC client with this
 transport. It decodes initial config and subsequent snapshots using the native
 server config schema. The current source fork reuses the provider list, detail
-layout, status presentation, override inheritance and reset controls. The complete
-upstream settings route and thread route are separate integration work.
+layout, status presentation, override inheritance and reset controls. Desktop and Web mount the stock routes through the shared router.
 
 On a machine with the pinned engine, build the capture entry and run the rendered
 integration test. Setting `CS_TEST_PROVIDER_SCREENSHOT` also captures the live
@@ -296,7 +317,7 @@ TMPDIR=/private/tmp CS_TEST_ENGINE_DIR=/Applications/CommonSwarm.app/Contents/Re
 
 ### Bound thread RPC sessions
 
-The native thread client opens a session against one agent seat. Each request
+The native thread client opens a session for one authorized thread. Each request
 signs the workspace, project and thread together with the device generation,
 binding epoch and installation key. The broker checks current enrollment and
 canonical roots on both transports. Relayed requests also require the binding
@@ -307,8 +328,7 @@ The client offers projected configuration, thread snapshots and events, and
 composer commands. The host verifies the selected thread before writing, clamps
 its runtime mode and resolves attachment references through the binding. Config
 reads and probes refresh the redacted project snapshot. The settings panel owns
-project override writes. This transport checkpoint precedes the native thread
-route mount.
+project override writes. The stock route uses this transport for the selected thread.
 
 The following test runs the bundled engine and Codex CLI against a local model
 endpoint that holds a turn open. It exercises the signed owner socket and a
@@ -322,19 +342,16 @@ TMPDIR=/private/tmp CS_TEST_ENGINE_DIR=/Applications/CommonSwarm.app/Contents/Re
 
 ### Composer entry
 
-A correlated seat hello advertises native thread sessions. The owner thread
-opens the signed RPC session for its current binding and closes it on a route,
-connection or binding change. Older hosts keep their existing command path.
-The renderer gets enabled provider instances and model names from the bound
-project. Each selection and text command uses the pinned RPC schema. Queued
-runs reference their text by user message ID. Attachments continue through the
-broker's verified upload path, and offline drafts keep the existing send queue.
+The stock route reads the scoped engine projection. The host resolves
+attachments and validates the current thread for each command. Changing the
+foreground thread leaves other sidebar subscriptions intact.
 
-The production composer uses a scoped fork of the pinned Tiptap literal-text
-editor and primary action. Source blob IDs are recorded in `UPSTREAM_PIN.json`.
-The application still mounts `AgentThreadView` and `AgentComposer`. Integrating
-the complete upstream route also requires its scoped shell subscription and
-atom registry. The project provider panel keeps the project-only write shape.
+Run the mounted Chromium suites from the shell directory to exercise the
+live router and sidebar against isolated engine and workspace fixtures.
+
+```sh
+node --import tsx --test --test-concurrency=1 tests/upstream-sidebar-agents-parity-w2.test.ts tests/upstream-sidebar-agents-parity-w3.test.ts tests/company-routes-stock.test.ts
+```
 
 To reproduce the renderer evidence, build the web capture entry and run the
 bound-client integration test with `CS_TEST_THREAD_SCREENSHOTS` set to an output

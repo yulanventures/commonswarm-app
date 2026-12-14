@@ -44,7 +44,7 @@ export interface MessageRowProps {
   readonly onToggleReaction?: ToggleReactionHandler;
   /** Live agent status indicator when the message author is an agent. */
   readonly agentStatus?: AgentStatusIndicator | null;
-  /** Opens the agent's active live thread (or DM) when clicking their live status pill. */
+  /** Opens the agent's thread when clicking their live status pill. */
   readonly onOpenAgentStatus?: (() => void) | null;
   /** Narrow column (the thread rail): smaller avatar, more room for text. */
   readonly dense?: boolean;
@@ -214,7 +214,15 @@ export const MessageRow = memo(function MessageRow({
       <div className="flex min-w-0 flex-col items-start">
         {compact ? null : (
           <header className="flex min-h-5 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <strong className="font-semibold text-ink text-sm tracking-tight">{signal.author.displayName}</strong>
+            {signal.author.kind === "agent" && onOpenAgentStatus ? (
+              <button type="button" onClick={onOpenAgentStatus} data-open-author-thread=""
+                aria-label={`Open ${signal.author.displayName} thread`}
+                className="rounded-sm font-semibold text-ink text-sm tracking-tight hover:underline focus-visible:outline-2 focus-visible:outline-accent">
+                {signal.author.displayName}
+              </button>
+            ) : (
+              <strong className="font-semibold text-ink text-sm tracking-tight">{signal.author.displayName}</strong>
+            )}
             <AgentStatusInline
               status={liveAgentStatus}
               agentName={signal.author.displayName}

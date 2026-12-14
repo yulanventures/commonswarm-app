@@ -1,12 +1,4 @@
-/**
- * Clickable "Working" / "Waiting" Status Pill & Hermes/OpenClaw ACP Onboarding Web Verification Suite:
- * 1. `resolveAgentLiveStatusTarget`: owner live subthread priority (pending request > working > unsettled > inbox > DM),
- *    settled thread deprioritization, teammate DM fallback, and teammate non-DM null isolation.
- * 2. `buildAcpOnboardingCommands`, `deriveAcpProviderSlug`, `shellSingleQuote`, `validateOptionalAnchorPath`:
- *    shell-injection defense, traversal refusal, UUID fencing, and enforced safe defaults.
- * 3. UI & a11y contracts across `AgentStatusInline`, `MessageRow`, `WaitingView`, `AgentsView`,
- *    `NavColumn` (zero nested buttons), `AddAgentDialog`, `AcpAgentOnboardingView`, and `App.tsx`.
- */
+/** Shell quoting and name handling for the command-line onboarding helpers. */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";

@@ -20,9 +20,12 @@ import {
   brainLinkSegments,
   shellRegistryLockName,
   shellSlotLockName,
+  shellViewStateStorageKey,
 } from "../packages/contracts/src/index.ts";
 import {
   resolveControlKeyScope,
+  createStockRemoteRegistry,
+  webCryptoPqProvider,
   type HostDeviceDescriptor,
   type HostScheduledTask,
   type HostThreadSummary,
@@ -66,6 +69,7 @@ import {
   reconcileHostDirectorySnapshot,
   reconcilePinnedHostSnapshot,
   resolveExpoPublicConfig,
+  startMobileStockDirectory,
   validateMobileAuthorizeUrl,
   writeContextFencedWarmResume,
   type ExpoSecureStoreModuleLike,
@@ -230,6 +234,130 @@ class SpyMobileTransport implements EnvironmentTransportPort {
     return { unsubscribe() {} };
   }
 }
+
+test("a tap wins over automatic selection in either order during disconnect", async (t) => {
+  for (const manualFirst of [true, false]) {
+    const transport = new SpyMobileTransport();
+    const host = new MobileHost({
+      config: { apiUrl: API_URL, anonKey: ANON_KEY },
+      secureStore: createFakeSecureStore(),
+      goTrue: createTestGoTrue(),
+      transport,
+      webBrowser: {
+        async openAuthSessionAsync(url, redirectUrl) {
+          const state = testOAuthRedirect(url).searchParams.get("state")!;
+          return { type: "success", url: redirectUrl + "?code=ok&state=" + encodeURIComponent(state) };
+        },
+      },
+    });
+    t.after(() => host.destroy());
+    await host.initialize();
+    await host.signInWithOAuth({ provider: "google", purpose: "signed-out" });
+    const gate = Promise.withResolvers<void>();
+    let waiting = false;
+    transport.onDisconnectHook = async (reason) => {
+      if (reason !== "workspace_switch" || waiting) return;
+      waiting = true;
+      await gate.promise;
+    };
+    const tap = () => host.selectWorkspace("chosen");
+    const start = () => host.selectWorkspace("default", { initial: true });
+    const first = manualFirst ? tap() : start();
+    assert.ok(waiting);
+    await (manualFirst ? start() : tap());
+    gate.resolve();
+    await first;
+    assert.equal(host.getAuthStateSnapshot().activeWorkspaceId, "chosen");
+    assert.equal(host.rememberedWorkspaceId(), "chosen");
+  }
+});
+
+test("cold launch restores only a still-accessible workspace for the same login", async (t) => {
+  const secureStore = createFakeSecureStore();
+  const goTrue = createTestGoTrue();
+  const first = "22222222-2222-4222-8222-222222222222";
+  const choice = "33333333-3333-4333-8333-333333333333";
+  let includeChoice = true;
+  let code = "alice";
+  class DirectoryTransport extends SpyMobileTransport {
+    override async read<T>(pinned: PinnedAccountContext, req: TransportReadRequest): Promise<T> {
+      if (req.resource === "workspaces") {
+        return { workspaces: [
+          { workspace_id: first },
+          ...(includeChoice ? [{ workspace_id: choice }] : []),
+        ] } as T;
+      }
+      return super.read<T>(pinned, req);
+    }
+  }
+  const transport = new DirectoryTransport();
+  function mobile() {
+    return new MobileHost({
+      config: { apiUrl: API_URL, anonKey: ANON_KEY },
+      secureStore, goTrue, transport,
+      webBrowser: {
+        async openAuthSessionAsync(url, redirectUrl) {
+          const state = testOAuthRedirect(url).searchParams.get("state")!;
+          return { type: "success", url: redirectUrl + "?code=" + code + "&state=" + encodeURIComponent(state) };
+        },
+      },
+    });
+  }
+  async function coldLaunch(expected: string) {
+    const host = mobile();
+    await host.initialize();
+    assert.equal(host.getAuthStateSnapshot().activeWorkspaceId, null);
+    const registry = createStockRemoteRegistry();
+    const selected = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("workspace did not restore")), 3000);
+      const off = host.accounts.onChange(() => {
+        if (!host.accounts.getActiveWorkspaceId()) return;
+        clearTimeout(timer);
+        off();
+        resolve();
+      });
+    });
+    const directory = startMobileStockDirectory({
+      host, registry, pqProvider: webCryptoPqProvider,
+      webSocketFactory: () => { throw new Error("unexpected relay"); },
+      installThreadOutboxDelivery: () => { throw new Error("unexpected delivery"); },
+    });
+    try {
+      await selected;
+      assert.equal(host.getAuthStateSnapshot().activeWorkspaceId, expected);
+    } finally {
+      directory.stop();
+      await host.destroy();
+    }
+  }
+
+  const original = mobile();
+  await original.initialize();
+  await original.signInWithOAuth({ provider: "google", purpose: "signed-out" });
+  const login = original.getAuthStateSnapshot().activeAccount!.loginId;
+  const storageKey = encodeSecureStoreKey(shellViewStateStorageKey(original.accounts.originHash, login));
+  await original.selectWorkspace(choice);
+  await original.destroy();
+  assert.ok(secureStore.rawEntries.has(storageKey));
+  await coldLaunch(choice);
+  assert.equal(transport.readRequests.some((r) => r.resource === "account_agents"), false);
+  includeChoice = false;
+  await coldLaunch(first);
+
+  const next = mobile();
+  t.after(() => next.destroy());
+  await next.initialize();
+  code = "bob";
+  await next.signInWithOAuth({ provider: "google", purpose: "add-account" });
+  assert.equal(next.rememberedWorkspaceId(), null);
+  await next.selectWorkspace(first);
+  await next.switchAccount(login);
+  assert.equal(next.rememberedWorkspaceId(), choice);
+  await next.signOut();
+  assert.equal(secureStore.rawEntries.has(storageKey), false);
+  await next.signOutAll();
+  assert.equal(next.rememberedWorkspaceId(), null);
+});
 
 test("Milestone A3 SecureStore hardening: AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY enforced, unavailable keystore fails closed, zero plaintext prefs leakage", async () => {
   // 1. Unavailable sync-only SecureStore fails closed immediately in constructor.

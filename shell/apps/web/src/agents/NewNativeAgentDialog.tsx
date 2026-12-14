@@ -1,5 +1,5 @@
 import { ChevronDownIcon, ChevronRightIcon, FolderOpenIcon } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ComponentType, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { WebShellRuntime } from "../bootstrap.ts";
 import { useLocalProviderSetup } from "../company/useLocalProviderSetup.ts";
 import {
@@ -12,7 +12,6 @@ import {
   DialogTitle,
   Input,
 } from "../kit/index.ts";
-import { StockProviderIcon } from "../upstream-shims/lib/StockProviderIcon.tsx";
 import {
   selectDefaultInstalledProvider,
   type DesktopLocalHostStatusSnapshot,
@@ -30,6 +29,7 @@ import {
 } from "./new-agent-providers.ts";
 
 export interface NewNativeAgentDialogProps {
+  readonly providerIcon?: ComponentType<{ kind: string; label: string; className?: string }>;
   readonly open: boolean;
   readonly onClose: () => void;
   readonly bridge: DesktopOnboardingBridgeLike;
@@ -39,7 +39,6 @@ export interface NewNativeAgentDialogProps {
   readonly workspaceId: string | null;
   readonly workspaceName: string | null;
   readonly onLaunched: (result: LaunchNativeAgentResult) => Promise<void> | void;
-  readonly onConnectExternal?: () => void;
 }
 
 type EffortChoice = "low" | "medium" | "high" | "xhigh";
@@ -129,7 +128,7 @@ export function NewNativeAgentDialog(props: NewNativeAgentDialogProps) {
 }
 
 function OpenNewAgentDialog({
-  onClose, bridge, hostStatus, runtime, contextScopeKey, workspaceId, onLaunched, onConnectExternal,
+  onClose, bridge, hostStatus, runtime, contextScopeKey, workspaceId, onLaunched, providerIcon: ProviderIcon,
 }: NewNativeAgentDialogProps) {
   const formId = useId();
   const nameInputId = useId();
@@ -328,7 +327,7 @@ function OpenNewAgentDialog({
                   const { instanceId, label } = row;
                   const title = (
                     <span className="flex shrink-0 items-center gap-2 text-sm font-medium text-ink-body">
-                      <StockProviderIcon kind={instanceId} label={label} className="size-4 shrink-0" />
+                      {ProviderIcon && <ProviderIcon kind={instanceId} label={label} className="size-4 shrink-0" />}
                       {label}
                     </span>
                   );
@@ -400,15 +399,7 @@ function OpenNewAgentDialog({
           )}
           {alert && <p role="alert" data-slot="new-agent-error" className="text-xs text-danger-ink">{alert}</p>}
         </DialogPanel>
-        <DialogFooter variant="bare" className="flex-row flex-wrap items-center justify-between sm:justify-between">
-          <div>
-            {onConnectExternal && (
-              <Button tone="quiet" size="sm" type="button" className="-ml-3" disabled={busy} onClick={() => {
-                onClose();
-                onConnectExternal();
-              }}>Connect external</Button>
-            )}
-          </div>
+        <DialogFooter variant="bare">
           <div className="flex items-center gap-2">
             <Button tone="quiet" size="sm" type="button" disabled={busy} onClick={onClose}>Cancel</Button>
             <Button tone="primary" size="sm" type="submit" form={formId} disabled={!canCreate}>

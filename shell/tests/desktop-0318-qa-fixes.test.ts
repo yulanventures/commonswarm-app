@@ -274,7 +274,7 @@ test("beginAgentRemoval.remove immediately clears roster, DM conversation, activ
       if (req.resource === "waiting_todos") return { queue: null } as T;
       return {} as T;
     },
-    command: async <T,>(): Promise<T> => ({ status: "committed" } as T),
+    command: async <T,>(): Promise<T> => ({ status: "accepted", ok: true } as T),
   };
 
   const connection = new ShellConnectionManager({ transport });
@@ -297,40 +297,15 @@ test("beginAgentRemoval.remove immediately clears roster, DM conversation, activ
   assert.equal(after.activeFeed, null, "open DM of removed agent must clear activeFeed");
   assert.equal(after.overview?.agents[AGENT_ID.toLowerCase()], undefined, "removed agent must leave overview");
 
-  // Even if a legacy non-roster DM conversation remained, resolveSidebarDirectMessages must never attach live status.
-  const sidebar = resolveSidebarDirectMessages({
-    roster: [],
-    members: [],
-    conversations: [
-      {
-        conversationId: DM_ID,
-        kind: "dm",
-        title: "qa-local-0317",
-        peerAgentId: AGENT_ID,
-        peerUserId: null,
-        channelId: null,
-        slug: null,
-        joined: true,
-        archivedAt: null,
-        unreadCount: 1,
-        lastActivityAt: "2026-12-07T22:00:00Z",
-        soleActiveAgentId: null,
-      },
-    ],
-    activeConversationId: DM_ID,
+  // A received unread event cannot bring a deleted agent back as a human DM.
+  assert.deepEqual(resolveSidebarDirectMessages({
+    conversations: [{
+      conversationId: DM_ID, kind: "dm", title: "qa-local-0317", peerAgentId: AGENT_ID,
+      participantNames: ["qa-local-0317"], unreadCount: 1, lastActivityAt: "2026-12-07T22:00:00Z",
+    }],
+    activeFeed: { kind: "conversation", conversationId: DM_ID },
     viewerUserId: OWNER_ID,
-    agentStatusFor: () => ({
-      state: "idle",
-      label: "Connected to host",
-      kind: "online",
-      tone: "online",
-      needsYou: false,
-      detail: null,
-      since: null,
-    }),
-  });
-  assert.equal(sidebar.unread.length, 1);
-  assert.equal(sidebar.unread[0]!.status, null, "non-roster agent DM must never show Connected to host");
+  }), []);
 });
 
 test("fetchDesktopLocalDirectory uses 'This Mac' label instead of 'Local host'", async () => {

@@ -235,30 +235,40 @@ test("Slice 2 Channels, Waiting, Brain/Files, and Host Directory view models pre
     {
       conversationId: "dm-older",
       kind: "dm",
-      title: "Agent Alpha",
-      participantNames: ["Agent Alpha"],
+      title: "Alpha",
+      peerUserId: "alpha",
+      participantNames: ["Alpha"],
       unreadCount: 0,
       lastActivityAt: "2026-12-10T10:00:00Z",
     },
     {
       conversationId: "dm-newer",
       kind: "dm",
-      title: "Agent Beta",
-      participantNames: ["Agent Beta"],
+      title: "Beta",
+      peerUserId: "beta",
+      participantNames: ["Beta"],
       unreadCount: 3,
       lastActivityAt: "2026-12-11T10:00:00Z",
+    },
+    {
+      conversationId: "retired",
+      kind: "dm",
+      title: "Old agent DM",
+      peerAgentId: "agent",
+      participantNames: ["Former agent"],
+      unreadCount: 8,
+      lastActivityAt: null,
     },
   ];
 
   // Unread badges exclude archived channels (2 + 1 + 3 = 6 chat unreads, 4 waiting).
   const badges = resolveMobileTabBadges({
     channels,
-    conversations,
     waitingAsksTotal: 2,
     waitingTodosTotal: 2,
     waitingAsks: [],
     waitingTodos: [],
-  });
+  }, buildMobileFeedLists(channels, conversations, null).directMessages);
   assert.deepEqual(badges, { chatUnread: 6, waitingCount: 4 });
 
   // Feed lists sort #general -> starred -> alphabetical, omit archived, and sort DMs newest-first.
@@ -273,7 +283,7 @@ test("Slice 2 Channels, Waiting, Brain/Files, and Host Directory view models pre
   assert.equal(feeds.channels[1]!.active, true);
   assert.deepEqual(
     feeds.directMessages.map((d) => d.title),
-    ["Agent Beta", "Agent Alpha"],
+    ["Beta", "Alpha"],
   );
 
   // Thread filtering keeps top-level & broadcast signals on main feed, and [root, ...replies] inside thread.

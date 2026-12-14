@@ -1,7 +1,22 @@
 const values = new Map<string, string>();
-const listeners = new Set<() => void>();
+const listeners = new Set<(sameView: boolean) => void>();
 let scope: string | undefined;
+let viewScope: string | undefined;
 let generation = 0;
+
+// Only the outline belongs to the workspace. Other settings can contain paths,
+// typed prompts and host preferences and must still turn over with the seat.
+const SIDEBAR_PREFERENCES = new Set([
+  "sidebar:working-expanded",
+  "sidebar:snoozed-expanded",
+  "sidebar:settled-expanded",
+  "sidebar:collapsed-groups",
+]);
+
+function isSidebarPreference(key: string): boolean {
+  return (key.startsWith("commonswarm:") || (key.startsWith("t3") && key.startsWith("code:", 2))) &&
+    SIDEBAR_PREFERENCES.has(key.slice(key.indexOf(":") + 1));
+}
 
 // Match only explicit stock UI storage prefixes (never a wildcard `commonswarm:` catch-all),
 // so same-origin `site/` and `shared/browser-session/` keys (`commonswarm:auth:v1:`,
@@ -103,24 +118,63 @@ export function clearStockUiLocalStorage(
 
 export const stockSettingsGeneration = () => generation;
 
-export function subscribeStockSettingsReset(reset: () => void): void {
+export function subscribeStockSettingsReset(reset: (sameView: boolean) => void): void {
   listeners.add(reset);
 }
 
-export function setStockSettingsScope(next: string | undefined): void {
-  if (next === scope) return;
+// Keep the list's layout while the next seat hydrates. Never forward a whole
+// client settings object, which can contain paths, commands or model choices.
+export function sidebarSettingsForView<T extends object>(defaults: T, previous: T): T {
+  const next = { ...defaults };
+  for (const key of [
+    "sidebarRowLayout",
+    "sidebarWorkingShelfEnabled",
+    "sidebarProjectGroupingMode",
+    "sidebarProjectSortOrder",
+    "sidebarThreadSortOrder",
+    "boringSidebarEnabled",
+    "boringSidebarMultilineRows",
+    "timestampFormat",
+  ]) {
+    if (Object.hasOwn(defaults, key) && Object.hasOwn(previous, key)) {
+      next[key as keyof T] = previous[key as keyof T];
+    }
+  }
+  return next;
+}
+
+export function setStockSettingsScope(draftScope: string | undefined, nextView: string | undefined): void {
+  const next = nextView ? draftScope : undefined;
+  if (next === scope && nextView === viewScope) return;
+  const sameView = Boolean(nextView) && nextView === viewScope;
+  viewScope = nextView;
   scope = next;
   generation++;
-  values.clear();
-  clearStockUiLocalStorage();
-  for (const reset of listeners) reset();
+  const removed: string[] = [];
+  if (sameView) {
+    for (const key of values.keys()) {
+      if (isSidebarPreference(key)) continue;
+      values.delete(key);
+      removed.push(key);
+    }
+  } else {
+    values.clear();
+    clearStockUiLocalStorage();
+  }
+  for (const reset of listeners) reset(sameView);
   if (typeof window !== "undefined" && typeof StorageEvent === "function") {
-    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    // A global clear also wakes account reconciliation and re-applies the
+    // theme. A seat switch invalidates just the keys it actually removed.
+    for (const key of sameView ? removed : [null]) {
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    }
   }
 }
 
 export const stockSettingsStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
   getItem: key => values.get(key) ?? null,
-  setItem: (key, value) => { if (scope) values.set(key, value); },
+  setItem: (key, value) => {
+    if (scope || (viewScope && isSidebarPreference(key))) values.set(key, value);
+  },
   removeItem: key => { values.delete(key); },
 };

@@ -10,7 +10,7 @@ import {
   preloadCompanySurface,
   useCompanyAuthError,
   useCompanyContextScopeKey,
-  useCompanyScopeKey,
+  CompanyWorkspace,
   useCompanyWorkspace,
   useLocalSeatThreads,
   useStockRemoteDirectory,
@@ -18,6 +18,8 @@ import {
   type CompanyShellDialogActions,
   type LocalSeatThread,
 } from "#company";
+import { StockProviderIcon } from "../lib/StockProviderIcon";
+import { LazyCommandPalette } from "./LazyCommandPalette";
 import type { AppSidebarLayout as StockLayout } from "~upstream/components/AppSidebarLayout";
 import { readThreadShell as stockReadThreadShell } from "~upstream/state/entities";
 import { threadEnvironment } from "~upstream/state/threads";
@@ -31,6 +33,7 @@ import { toastManager } from "~/components/ui/toast";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentPresentations } from "~/state/presentation";
 import { environmentThreadShells } from "~/state/threads";
+import { remoteStockEnvironmentId } from "../../../../../packages/contracts/src/stock-scope.ts";
 import type { ActiveFeedTarget, ShellWorkspaceSection } from "../../../../../packages/contracts/src/index.ts";
 import {
   agentHostStatusIndicator,
@@ -38,12 +41,11 @@ import {
   agentThreadStatusIndicator,
   agentThreadUnavailableIndicator,
   agentThreadWorkStateFromEngineLabel,
+  isPeopleConversation,
   renameRefusal,
   type AgentRemovalQuestion,
   type AgentStatusIndicator,
   type HostBindingStatusInput,
-  type SidebarAgentRowDetail,
-  type SidebarHostFilterOption,
 } from "../../../../../packages/runtime/src/index.ts";
 import { AgentChannelPicker } from "../../agents/AgentChannelPicker.tsx";
 import { readChannelPermissions, type ChannelPicker } from "../../agents/agent-channels.ts";
@@ -55,9 +57,6 @@ import {
   type LaunchNativeAgentResult,
 } from "../../agents/desktop-onboarding.ts";
 
-const LazyAddAgentDialog = lazy(() =>
-  import("../../agents/AddAgentDialog.tsx").then((m) => ({ default: m.AddAgentDialog })),
-);
 const LazyLocalHostSetupDialog = lazy(() =>
   import("../../agents/LocalHostSetupDialog.tsx").then((m) => ({ default: m.LocalHostSetupDialog })),
 );
@@ -69,6 +68,7 @@ const LazyInvitePersonDialog = lazy(() =>
 );
 import {
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
+  agentThreadBinding,
   canKeepActiveRemoteStockRoute,
   canNavigateToRemoteStockEntry,
   countHostsNeedingAttention,
@@ -77,7 +77,6 @@ import {
   hostAwaitsIdentity,
   resolveDirectAgentRemoteNavigation,
 } from "../../company/host-directory-view.ts";
-import { Button } from "../../kit/index.ts";
 import { ChannelHeaderActions, ChannelToolsProvider, useChannelTools } from "../../company/ChannelTools.tsx";
 import { channelViewerRole, createChannelAccess } from "../../company/channel-access.ts";
 import { ChannelAgentProvider, type ChannelAgentResolver } from "../../shell/ChannelAgents.tsx";
@@ -105,6 +104,7 @@ import {
 import {
   isStockSettingsRoutePath,
   isStockUsageRoutePath,
+  readLocalStockBindings,
   readLocalStockEnvironments,
   readStockRegistration,
   releaseAllLocalStockSeats,
@@ -116,7 +116,7 @@ import {
 } from "../lib/stock-ipc";
 import { setStockDraftScope } from "../lib/stock-drafts";
 import { STOCK_NAV_PARTS, showStockMenu } from "../lib/stock-nav";
-import { observeRemoteStock, openRemoteStock, remoteStockEnvironments, STEADY_POLL_DELAY } from "../lib/stock-remote";
+import { isChannelWakeOnlyEnvironment, observeRemoteStock, openRemoteStock, remoteStockEnvironments, STEADY_POLL_DELAY } from "../lib/stock-remote";
 import {
   registerCommonSwarmNewAgentHandler,
   registerCommonSwarmThreadMenuHandler,
@@ -126,16 +126,13 @@ import {
   type CommonSwarmThreadActionMenuId,
   type CommonSwarmThreadRenameResult,
 } from "../lib/stock-sidebar-bridge";
-import { filterThreadPinningShells } from "../state/entities";
+import { ownerThreadCandidates, threadPlacementKey, threadsAwaitingShell, workspaceAgentThreads, type AgentThread } from "../../shell/agent-threads.ts";
 
 // Every thread of every environment that is enabled right now: the local ones and each
 // connected host. Nothing is opened to read them.
 const subscribeThreadShells = (notify: () => void) =>
   appAtomRegistry.subscribe(environmentThreadShells.threadShellsAtom, notify);
 const readThreadShells = () => appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
-const subscribeProviders = (notify: () => void) =>
-  appAtomRegistry.subscribe(environmentPresentations.providersByEnvironmentAtom, notify);
-const readProviders = () => appAtomRegistry.get(environmentPresentations.providersByEnvironmentAtom);
 const subscribeServerConfigs = (notify: () => void) =>
   appAtomRegistry.subscribe(environmentPresentations.serverConfigsAtom, notify);
 const readServerConfigs = () => appAtomRegistry.get(environmentPresentations.serverConfigsAtom);
@@ -211,6 +208,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const contextScopeKey = useCompanyContextScopeKey();
   const navigate = useNavigate();
   const stockRegistration = useSyncExternalStore(subscribeStockEnvironment, readStockRegistration);
+  const localStockBindings = useSyncExternalStore(subscribeStockEnvironment, readLocalStockBindings);
   const localStockEnvironments = useSyncExternalStore(
     subscribeStockEnvironment,
     readLocalStockEnvironments,
@@ -235,6 +233,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const contextScopeKeyRef = useRef(contextScopeKey);
   contextScopeKeyRef.current = contextScopeKey;
   const selectionSeqRef = useRef(0);
+  const conversationSeq = useRef(0);
+  const requestedSeat = useRef<{ scope: string; from: string; seat: LocalSeatThread } | null>(null);
   const stage: StockSeatStage<LocalSeatThread> =
     contextScopeKey && scopedStage.scopeKey === contextScopeKey
       ? scopedStage.stage
@@ -258,14 +258,12 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     sameStockSeat(liveRegistration, stage.staged)
       ? liveRegistration
       : null;
-  const environmentId = liveRegistration?.environmentId;
   const remote = useSyncExternalStore(observeRemoteStock, remoteStockEnvironments);
   const threadShells = useSyncExternalStore(subscribeThreadShells, readThreadShells);
   const liveThreadByKey = useMemo(
     () => new Map(threadShells.map((thread) => [`${thread.environmentId}\n${thread.id}`, thread])),
     [threadShells],
   );
-  const providersByEnvironment = useSyncExternalStore(subscribeProviders, readProviders);
   const serverConfigs = useSyncExternalStore(subscribeServerConfigs, readServerConfigs);
   const pathname = useLocation({ select: (location) => location.pathname });
   const { environmentId: routeEnvironment, threadId: routeThread } = useMemo(
@@ -282,7 +280,14 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     readonly environmentId: string;
     readonly threadId: string;
   } | null>(null);
-  const rawRemoteMatch = remote.find((host) => host.id === routeEnvironment && host.threadId === routeThread);
+  // The directory and a warm relay may briefly outlive a roster update. Drop
+  // access in this render, before the asynchronous registry refresh finishes.
+  const ownedThreads = useMemo(
+    () => ownerThreadCandidates(state.roster, state.activeAccount?.userId ?? null),
+    [state.roster, state.activeAccount?.userId],
+  );
+  const rawRemoteMatch = remote.find((host) =>
+    host.id === routeEnvironment && host.threadId === routeThread && ownedThreads.has(host.seatId.toLowerCase()));
   const previouslyMountedRemote = Boolean(
     contextScopeKey &&
     routeEnvironment &&
@@ -330,7 +335,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     return alreadyPresent ? fetchedSeats : [...fetchedSeats, pendingLaunchedSeat.seat];
   }, [contextScopeKey, fetchedSeats, pendingLaunchedSeat]);
   const seatsKey = useMemo(
-    () => JSON.stringify(rawSeats.map((seat) => [seat.seatId, seat.threadId, seat.label, Boolean(seat.channelWakeOnly)])),
+    () => JSON.stringify(rawSeats.map((seat) => [seat.seatId, seat.threadId, seat.deviceId, seat.label, Boolean(seat.channelWakeOnly)])),
     [rawSeats],
   );
   const seats = useMemo<readonly LocalSeatThread[]>(() => rawSeats, [seatsKey]);
@@ -359,23 +364,27 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const isUsageRoute = pathname === "/usage";
   const isWorkflowsRoute = Boolean(desktopBridge) && (pathname === "/workflows" || pathname.startsWith("/workflows/"));
-  // Pull requests and issues read through the live local registration, so they show only with one.
-  const localCapabilities = environmentId
-    ? serverConfigs.get(EnvironmentId.make(environmentId))?.environment.capabilities
-    : undefined;
-  const localPullRequests = localCapabilities?.pullRequests === true;
-  const localIssues = localCapabilities?.issues === true;
+  // Both source-control pages read the connected environments. Their shortcuts
+  // belong to this workspace's capable local registrations, not the selected row.
+  const localSupports = (capability: "pullRequests" | "issues") =>
+    Boolean(contextScopeKey) && localStockEnvironments.some((entry) =>
+      entry.kind === "seat" && entry.scopeKey === contextScopeKey &&
+      seats.some((seat) => !seat.channelWakeOnly && sameStockSeat(seat, entry)) &&
+      serverConfigs.get(EnvironmentId.make(entry.environmentId))?.environment.capabilities[capability] === true);
+  const localPullRequests = localSupports("pullRequests");
+  const localIssues = localSupports("issues");
   const isPullRequestsRoute = pathname === "/pull-requests" || pathname.startsWith("/pull-requests/");
   const isIssuesRoute = pathname === "/issues" || pathname.startsWith("/issues/");
-  const isLocalSourceControlRoute = isStockSourceControlRoute(pathname) && Boolean(liveRegistration);
+  const isLocalSourceControlRoute = isStockSourceControlRoute(pathname) &&
+    ((isPullRequestsRoute && localPullRequests) || (isIssuesRoute && localIssues));
   const showPage = pathname.startsWith("/company/") || isSettingsRoute || isUsageRoute || isWorkflowsRoute ||
     isLocalSourceControlRoute || matchingThread;
-  const draftScope = useCompanyScopeKey(
-    remoteMatch?.id ??
-      (matchingLocalThread
-        ? (stagedRegistration?.environmentId ?? pooledLocalMatch?.entry.environmentId)
-        : undefined),
-  );
+  // Route identity wins over the previous selection during an in-pool switch.
+  const draftScope = JSON.stringify([
+    contextScopeKey,
+    matchingThread ? routeEnvironment : null,
+    remoteMatch?.marker ?? pooledLocalMatch?.entry.marker ?? null,
+  ]);
   const [localHostState, setLocalHostState] = useState<{
     readonly scopeKey: string;
     readonly status: DesktopLocalHostStatusSnapshot | null;
@@ -390,29 +399,22 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const localDeviceIdRef = useRef<string | null>(localHostStatus?.deviceId ?? null);
   localDeviceIdRef.current = localHostStatus?.deviceId ?? null;
 
-  const [pendingRemoteSelectionState, setPendingRemoteSelection] = useState<{
+  const [pendingAgentState, setPendingAgent] = useState<{
     readonly scopeKey: string;
     readonly originPathname: string;
-    readonly environmentId: string;
-    readonly threadId: string;
-    readonly principalId: string;
+    readonly thread: AgentThread;
   } | null>(null);
-  const pendingRemoteSelection =
-    pendingRemoteSelectionState && pendingRemoteSelectionState.scopeKey === contextScopeKey
-      ? pendingRemoteSelectionState
-      : null;
+  const pendingAgent = pendingAgentState?.scopeKey === contextScopeKey ? pendingAgentState : null;
 
   // Synchronously fence dialog states by (loginId, workspaceId, viewGeneration).
   const [dialogState, setDialogState] = useState<{
     readonly scopeKey: string;
-    readonly addAgentMode: "all" | "existing" | null;
     readonly newNativeAgentOpen: boolean;
     readonly localHostSetupOpen: boolean;
     readonly openNewAgentAfterSetup: boolean;
     readonly invitePersonOpen: boolean;
   }>({
     scopeKey: contextScopeKey,
-    addAgentMode: null,
     newNativeAgentOpen: false,
     localHostSetupOpen: false,
     openNewAgentAfterSetup: false,
@@ -422,7 +424,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     ? dialogState
     : {
         scopeKey: contextScopeKey,
-        addAgentMode: null,
         newNativeAgentOpen: false,
         localHostSetupOpen: false,
         openNewAgentAfterSetup: false,
@@ -530,6 +531,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         ) {
           return;
         }
+        if (!ok) requestedSeat.current = null;
         setScopedStage((current) =>
           current.scopeKey === requestScopeKey && sameStockSeat(current.stage.live, seat)
             ? { ...current, failedSeatId: ok ? null : seat.seatId }
@@ -552,22 +554,11 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   }, [heldRemovingSeat, seats]);
   const pooledBaseSeatsRef = useRef(pooledBaseSeats);
   pooledBaseSeatsRef.current = pooledBaseSeats;
-  // Keep up to 16 writable local bound seats pooled for live sidebar status, icons, and triage.
-  // Exclude channelWakeOnly read-only seats so they never populate background "Local" environments
-  // that hijack Settings -> Providers with limited permissions, and exclude the active foreground
-  // seat (owned by selectStockSeat; stock-ipc preserves foregroundKey).
+  // Selection changes connector authority, not membership of the writable pool.
+  // A read-only channel seat can only be registered explicitly, never by the list.
   const backgroundPoolSeats = useMemo(
-    () =>
-      pooledBaseSeats.filter(
-        (seat) =>
-          seat.channelWakeOnly !== true &&
-          (!stage.live || !sameStockSeat(seat, stage.live)),
-      ),
-    [pooledBaseSeats, stage.live],
-  );
-  const backgroundPoolKey = useMemo(
-    () => JSON.stringify(backgroundPoolSeats.map((seat) => [seat.seatId, seat.threadId, seat.label])),
-    [backgroundPoolSeats],
+    () => pooledBaseSeats.filter((seat) => !seat.channelWakeOnly),
+    [pooledBaseSeats],
   );
   const [settledPool, setSettledPool] = useState<{
     readonly scopeKey: string;
@@ -586,22 +577,28 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     };
     void syncLocalStockSeats(backgroundPoolSeats, contextScopeKey).then(settled, settled);
     return () => { current = false; };
-  }, [backgroundPoolKey, backgroundPoolSeats, contextScopeKey]);
-  // Promoting a pooled local seat opened directly through the upstream sidebar keeps foreground semantics.
+  }, [backgroundPoolSeats, contextScopeKey, stage.live]);
+  // T3 navigates first for an already mounted thread. A foreground flag update
+  // must not re-open the old route while leaving it for a channel or another agent.
+  const routedSeat = pooledLocalMatch?.seat;
   useEffect(() => {
-    if (!pooledLocalMatch) return;
-    if (
-      stageStateRef.current.scopeKey === contextScopeKey &&
-      sameStockSeat(stageStateRef.current.stage.staged, pooledLocalMatch.seat)
-    ) {
-      return;
+    const pending = requestedSeat.current;
+    if (pending && (pending.scope !== contextScopeKey || pending.from !== pathname)) {
+      requestedSeat.current = null;
     }
-    applySeatIntent({ kind: "open", seat: pooledLocalMatch.seat });
-  }, [applySeatIntent, contextScopeKey, pooledLocalMatch]);
-  // Navigation follows the current scope's staged seat and matched registration only: a
-  // registration that comes back while on Settings or Usage, or after a scope switch, pulls nobody.
+    if (!routedSeat || requestedSeat.current) return;
+    if (stageStateRef.current.scopeKey === contextScopeKey &&
+        sameStockSeat(stageStateRef.current.stage.staged, routedSeat)) return;
+    applySeatIntent({ kind: "open", seat: routedSeat });
+  }, [applySeatIntent, contextScopeKey, pathname, routedSeat]);
+
+  // Only a direct request from a seat row, launch or deep link needs us to
+  // navigate after admission. A fresh snapshot by itself never changes routes.
   useEffect(() => {
-    if (!contextScopeKey || !stage.staged || !stagedRegistration) return;
+    const pending = requestedSeat.current;
+    if (!pending || pending.scope !== contextScopeKey || pending.from !== pathname ||
+        !stage.staged || !stagedRegistration || !sameStockSeat(pending.seat, stage.staged)) return;
+    requestedSeat.current = null;
     void navigate({
       to: "/$environmentId/$threadId",
       params: {
@@ -609,7 +606,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         threadId: ThreadId.make(stage.staged.threadId),
       },
     });
-  }, [contextScopeKey, navigate, stage.staged, stagedRegistration]);
+  }, [contextScopeKey, navigate, pathname, stage.staged, stagedRegistration]);
   // The registration ends with the seat it is for.
   useEffect(() => {
     applySeatIntent({ kind: "seats", seats: pooledBaseSeats });
@@ -620,8 +617,9 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     if (seatScopeRef.current === contextScopeKey) return;
     seatScopeRef.current = contextScopeKey;
     mountedRemoteThreadRef.current = null;
+    requestedSeat.current = null;
     setPendingLaunchedSeat(null);
-    setPendingRemoteSelection(null);
+    setPendingAgent(null);
     setRemovingSeatHoldState(null);
     removalArchiveTargetsRef.current.clear();
     releaseAllLocalStockSeats();
@@ -656,15 +654,15 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       stageStateRef.current.scopeKey === contextScopeKey &&
       (stageStateRef.current.stage.staged || stageStateRef.current.stage.live)
     ) {
-      setPendingRemoteSelection(null);
+      setPendingAgent(null);
       applySeatIntent({ kind: "leave" });
     }
     syncStockHostFallback();
   }, [applySeatIntent, contextScopeKey, desktopBridge, isWorkflowsRoute]);
   useLayoutEffect(() => {
-    setStockDraftScope(draftScope);
-    return () => setStockDraftScope(undefined);
-  }, [draftScope, remoteMatch?.marker]);
+    setStockDraftScope(draftScope, contextScopeKey || undefined);
+  }, [draftScope, contextScopeKey]);
+  useLayoutEffect(() => () => setStockDraftScope(undefined, undefined), []);
   // A published remote row still needs its first relay registration. A local one needs
   // the binding read and the pool for that exact set of seats. Neither admits a route.
   const localPending = desktopBridge && (!localSeatsLoaded ||
@@ -683,24 +681,40 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   }, [navigate, pathname, showPage, threadPending]);
 
   const clearStockSeatSelection = useCallback(() => {
-    setPendingRemoteSelection(null);
+    conversationSeq.current++;
+    requestedSeat.current = null;
+    setPendingAgent(null);
     applySeatIntent({ kind: "leave" });
   }, [applySeatIntent]);
 
   /** Settings and Usage: off the stage, registration kept. */
   const parkStockSeat = useCallback(() => {
-    setPendingRemoteSelection(null);
+    conversationSeq.current++;
+    requestedSeat.current = null;
+    setPendingAgent(null);
     applySeatIntent({ kind: "park" });
   }, [applySeatIntent]);
 
   const selectLocalSeat = useCallback((seat: LocalSeatThread) => {
-    setPendingRemoteSelection(null);
+    if (!contextScopeKey || contextScopeKeyRef.current !== contextScopeKey) return;
+    conversationSeq.current++;
+    setPendingAgent(null);
+    requestedSeat.current = { scope: contextScopeKey, from: pathname, seat };
     applySeatIntent({ kind: "open", seat });
-  }, [applySeatIntent]);
+  }, [applySeatIntent, contextScopeKey, pathname]);
+
+  // Browser history and direct links bypass the sidebar click handlers.
+  useEffect(() => {
+    if (requestedSeat.current || routeKeepsStockRegistration(pathname)) return;
+    if ((pathname.startsWith("/company/") || remoteMatch) && stageStateRef.current.stage.live) {
+      applySeatIntent({ kind: "leave" });
+    }
+  }, [applySeatIntent, pathname, remoteMatch]);
 
   const selectRemoteHost = useCallback((hostId: string, threadId: string) => {
-    setPendingRemoteSelection(null);
-    const candidate = remote.find((entry) => entry.id === hostId && entry.threadId === threadId);
+    setPendingAgent(null);
+    const candidate = remote.find((entry) =>
+      entry.id === hostId && entry.threadId === threadId && ownedThreads.has(entry.seatId.toLowerCase()));
     if (!canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry: candidate })) {
       return;
     }
@@ -709,33 +723,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       to: "/$environmentId/$threadId",
       params: { environmentId: EnvironmentId.make(hostId), threadId: ThreadId.make(threadId) },
     });
-  }, [clearStockSeatSelection, contextScopeKey, hostDirectory, navigate, remote]);
-
-  useEffect(() => {
-    if (!pendingRemoteSelection || !contextScopeKey) return;
-    if (pathname !== pendingRemoteSelection.originPathname) {
-      setPendingRemoteSelection(null);
-      return;
-    }
-    const candidate = remote.find(
-      (entry) =>
-        entry.id === pendingRemoteSelection.environmentId &&
-        entry.threadId === pendingRemoteSelection.threadId,
-    );
-    if (canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry: candidate })) {
-      selectRemoteHost(pendingRemoteSelection.environmentId, pendingRemoteSelection.threadId);
-      return;
-    }
-    const stillConnecting = findConnectingRemoteStockCandidate({
-      scopeKey: contextScopeKey,
-      hostDirectory,
-      remote,
-      principalId: pendingRemoteSelection.principalId,
-    });
-    if (!stillConnecting || stillConnecting.id !== pendingRemoteSelection.environmentId) {
-      setPendingRemoteSelection(null);
-    }
-  }, [contextScopeKey, hostDirectory, pathname, pendingRemoteSelection, remote, selectRemoteHost]);
+  }, [clearStockSeatSelection, contextScopeKey, hostDirectory, navigate, ownedThreads, remote]);
 
   const archiveBoundThreadAfterRemoval = useCallback(
     async (placement: ResolvedArchivePlacement, expectedScopeKey: string): Promise<void> => {
@@ -930,6 +918,37 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     [activeWorkspaceName, beginCompositeAgentRemoval],
   );
 
+  const currentPath = useRef(pathname);
+  useLayoutEffect(() => {
+    currentPath.current = pathname;
+    return () => { conversationSeq.current++; };
+  }, [pathname]);
+  const handleOpenDirectPerson = useCallback((id: string) => {
+    const pinned = runtime.accounts.pinContext();
+    if (!contextScopeKey || contextScopeKeyRef.current !== contextScopeKey || !pinned?.workspaceId ||
+        !pinned.isCurrent(pinned.workspaceId)) return;
+    clearStockSeatSelection();
+    const existing = runtime.controller.getState().conversations.find((dm) =>
+      dm.kind === "dm" && dm.peerUserId?.toLowerCase() === id.toLowerCase(),
+    );
+    if (existing) {
+      void runtime.controller.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
+      void navigate({ to: "/company/dms" });
+      return;
+    }
+    const seq = conversationSeq.current;
+    const origin = currentPath.current;
+    const isCurrent = () => seq === conversationSeq.current && currentPath.current === origin &&
+      contextScopeKeyRef.current === contextScopeKey && pinned.isCurrent(pinned.workspaceId);
+    const open = runtime.controller.openUserDirectMessage(id);
+    if (!open) return;
+    void open.then((conversationId) => {
+      if (conversationId && isCurrent()) void navigate({ to: "/company/dms" });
+    }).catch(() => {
+      if (isCurrent()) toastManager.add({ type: "error", title: "Could not open conversation" });
+    });
+  }, [clearStockSeatSelection, contextScopeKey, navigate, runtime]);
+
   const channelAccess = useMemo(
     () => createChannelAccess(runtime.controller, runtime.accounts.pinContext()),
     [runtime, contextScopeKey],
@@ -1023,18 +1042,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     leaveChannel: (channelId: string) => runtime.controller.leaveChannel(channelId),
     archiveChannel: (channelId: string) => runtime.controller.archiveChannel(channelId),
     renameAgent: (principalId: string, name: string) => renameAgentWithEngineSync(principalId, name),
-    openAgentDirectMessage: (principalId: string) => {
-      clearStockSeatSelection();
-      const existing = state.conversations.find((conversation) => conversation.peerAgentId === principalId);
-      if (existing) {
-        void runtime.controller.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
-        void navigate({ to: "/company/dms" });
-        return;
-      }
-      void (runtime.controller.openAgentDirectMessage?.(principalId) ?? Promise.resolve()).then(() => {
-        void navigate({ to: "/company/dms" });
-      });
-    },
     removeAgent: (
       principalId: string,
       opener: HTMLElement | null,
@@ -1057,23 +1064,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     state.conversations,
     state.roster,
   ]);
-
-  const handleOpenDirectPerson = (userId: string) => {
-    clearStockSeatSelection();
-    const existing = state.conversations.find((conversation) => conversation.peerUserId === userId);
-    if (existing) {
-      void runtime.controller.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
-      void navigate({ to: "/company/dms" });
-      return;
-    }
-    if (runtime.controller.openUserDirectMessage) {
-      void runtime.controller.openUserDirectMessage(userId).then(() => {
-        void navigate({ to: "/company/dms" });
-      });
-      return;
-    }
-    void navigate({ to: "/company/dms" });
-  };
 
   const openSettingsSection = useCallback(
     (section: CompanySettingsSectionId) => {
@@ -1185,10 +1175,20 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     [state.roster],
   );
 
-  const localSeatByPrincipalId = useMemo(
-    () => new Map(seats.map((seat) => [seat.seatId.toLowerCase(), seat])),
-    [seats],
-  );
+  const agentThreads = useMemo(() => workspaceAgentThreads({
+    scopeKey: contextScopeKey,
+    viewerId: state.activeAccount?.userId ?? null,
+    roster: state.roster,
+    local: seats,
+    registrations: localStockBindings,
+    directory: hostDirectory,
+    remote,
+    isChannelOnly: isChannelWakeOnlyEnvironment,
+  }), [contextScopeKey, state.activeAccount?.userId, state.roster, seats, localStockBindings, hostDirectory, remote]);
+
+  const localSeatFor = useCallback((thread: AgentThread) =>
+    !thread.remoteId ? seats.find((seat) => seat.seatId.toLowerCase() === thread.principalId.toLowerCase() &&
+      seat.threadId === thread.threadId && (!seat.deviceId || seat.deviceId === thread.hostId)) : undefined, [seats]);
 
   const liveOverview =
     state.failedReads.includes("overview") || state.overview?.workspaceId !== state.activeWorkspaceId
@@ -1196,9 +1196,11 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       : state.overview;
 
   const resolveHostPresenceForPrincipal = useCallback(
-    (principalId: string) => {
+    (principalId: string, placement?: AgentThread) => {
       const key = principalId.toLowerCase();
-      const directoryEntry = hostDirectory.bindingsByPrincipalId.get(key);
+      const thread = placement ?? agentThreads.byPrincipalId.get(key);
+      if (!thread) return null;
+      const directoryEntry = agentThreadBinding(hostDirectory, key, thread);
       if (directoryEntry) {
         const { host } = directoryEntry;
         if (host.isLocalMac) {
@@ -1224,9 +1226,11 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
             awaitsIdentity: hostAwaitsIdentity(host),
           };
         }
-        const remoteEntry =
-          remote.find((entry) => entry.hostId === host.deviceId && entry.seatId.toLowerCase() === key) ??
-          remote.find((entry) => entry.hostId === host.deviceId);
+        const { binding } = directoryEntry;
+        const environmentId = remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration);
+        const remoteEntry = remote.find((entry) =>
+          entry.id === environmentId && entry.hostId === host.deviceId &&
+          entry.seatId.toLowerCase() === key && entry.threadId === binding.engineThreadId);
         if (remoteEntry?.presence === "connected") {
           return {
             deviceId: host.deviceId,
@@ -1270,7 +1274,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           presenceLabel: host.online ? "Online" : "Offline",
         };
       }
-      if (localSeatByPrincipalId.has(key)) {
+      if (localSeatFor(thread)) {
         return {
           deviceId: "local",
           label: "This Mac",
@@ -1283,103 +1287,24 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       }
       return null;
     },
-    [hostDirectory.bindingsByPrincipalId, localSeatByPrincipalId, remote],
+    [hostDirectory, agentThreads, localSeatFor, remote],
   );
 
-  const agentHostFor = useCallback(
-    (principalId: string) => {
-      const resolved = resolveHostPresenceForPrincipal(principalId);
-      if (!resolved) return null;
-      return {
-        deviceId: resolved.deviceId,
-        label: resolved.label,
-        online: resolved.online,
-        presence: { kind: resolved.presenceKind, label: resolved.presenceLabel },
-        isLocalMac: resolved.isLocalMac,
-      };
-    },
-    [resolveHostPresenceForPrincipal],
-  );
-
-  /** The agent's bound thread in an environment that is live right now, or null. */
-  const liveThreadFor = useCallback(
-    (principalId: string) => {
-      const key = principalId.toLowerCase();
-      const localSeat = localSeatByPrincipalId.get(key);
-      if (localSeat) {
-        const localEnv =
-          (liveRegistration && sameStockSeat(liveRegistration, localSeat) ? liveRegistration : null) ??
-          localStockEnvironments.find(
-            (entry) =>
-              entry.kind === "seat" &&
-              entry.scopeKey === contextScopeKey &&
-              sameStockSeat(entry, localSeat),
-          ) ??
-          null;
-        if (!localEnv) return null;
-        const thread = liveThreadByKey.get(`${localEnv.environmentId}\n${localSeat.threadId}`);
-        return thread ? { environmentId: localEnv.environmentId, thread } : null;
-      }
-      // The same fence that admits navigation: this scope's directory, a paired host, a live binding.
-      const entry = remote.find(
-        (candidate) =>
-          candidate.seatId.toLowerCase() === key &&
-          canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry: candidate }),
-      );
-      if (!entry) return null;
-      const thread = liveThreadByKey.get(`${entry.id}\n${entry.threadId}`);
-      return thread ? { environmentId: entry.id, thread } : null;
-    },
-    [contextScopeKey, hostDirectory, liveRegistration, liveThreadByKey, localSeatByPrincipalId, localStockEnvironments, remote],
-  );
-
-  const agentDetailFor = useCallback(
-    (principalId: string): SidebarAgentRowDetail | null => {
-      const key = principalId.toLowerCase();
-      const seat = rosterByPrincipalId.get(key);
-      const live = liveThreadFor(principalId);
-      // The live thread says which provider runs it. Without one, the roster's model text may
-      // name it (the row resolver reads that).
-      const liveInstanceId = live ? (live.thread.runtime?.providerInstanceId ?? live.thread.modelSelection.instanceId) : null;
-      const liveProvider = live
-        ? (providersByEnvironment.get(EnvironmentId.make(live.environmentId))?.find((provider) => provider.instanceId === liveInstanceId) ?? null)
-        : null;
-      const liveModel = live?.thread.modelSelection.model ?? null;
-      const modelLabel =
-        (liveModel ? (liveProvider?.models.find((model) => model.slug === liveModel)?.name ?? liveModel) : null) ??
-        seat?.model ??
-        null;
-      const resolved = resolveHostPresenceForPrincipal(principalId);
-      if (!resolved) return null;
-      return {
-        agentKind: "thread",
-        hostId: resolved.deviceId,
-        hostLabel: resolved.label,
-        hostOnline: resolved.online,
-        hostPresenceKind: resolved.presenceKind,
-        hostPresenceLabel: resolved.presenceLabel,
-        isLocalMac: resolved.isLocalMac,
-        modelLabel,
-        threadId:
-          live?.thread.id ??
-          localSeatByPrincipalId.get(key)?.threadId ??
-          hostDirectory.bindingsByPrincipalId.get(key)?.binding.engineThreadId ??
-          null,
-        ...(live ? { threadTitle: live.thread.title, branchLabel: live.thread.branch } : {}),
-        ...(liveProvider
-          ? {
-              providerKind: String(liveProvider.driver),
-              providerLabel: liveProvider.displayName ?? live?.thread.runtime?.providerName ?? String(liveProvider.driver),
-            }
-          : {}),
-      };
-    },
-    [hostDirectory.bindingsByPrincipalId, liveThreadFor, localSeatByPrincipalId, providersByEnvironment, resolveHostPresenceForPrincipal, rosterByPrincipalId],
-  );
+  const liveThreadFor = useCallback((principalId: string) => {
+    const placement = agentThreads.byPrincipalId.get(principalId.toLowerCase());
+    if (!placement) return null;
+    for (const [environmentId, candidate] of agentThreads.environments) {
+      if (candidate !== placement) continue;
+      const thread = liveThreadByKey.get(environmentId + "\n" + placement.threadId);
+      if (thread) return { environmentId, thread };
+    }
+    return null;
+  }, [agentThreads, liveThreadByKey]);
 
   const agentStatusFor = useCallback(
     (principalId: string): AgentStatusIndicator | null => {
       const resolved = resolveHostPresenceForPrincipal(principalId);
+      if (pendingAgent?.thread.principalId === principalId) return agentThreadStatusIndicator("connecting", resolved?.label);
       // A host that cannot be reached comes first: nothing else about the agent can be true.
       if (
         resolved &&
@@ -1410,163 +1335,98 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         : null;
       return agentStatusIndicator(liveOverview, principalId, Date.now(), {}, undefined, null, undefined, hostBinding);
     },
-    [failedSeatId, liveOverview, liveThreadFor, resolveHostPresenceForPrincipal],
+    [failedSeatId, liveOverview, liveThreadFor, pendingAgent, resolveHostPresenceForPrincipal],
   );
+
+  const handleOpenDirectAgent = useCallback(
+    (target: AgentThread, retry = false) => {
+      if (!contextScopeKey || contextScopeKeyRef.current !== contextScopeKey) return;
+      const { principalId, remoteId } = target;
+      const thread = agentThreads.placements.get(threadPlacementKey(target));
+      // A delayed response cannot follow a reassignment, epoch change or another computer.
+      if (!thread || thread.principalId !== principalId || thread.remoteId !== remoteId || thread.channelOnly) {
+        setPendingAgent(null);
+        return;
+      }
+      const localSeat = localSeatFor(thread);
+      if (localSeat && !localSeat.channelWakeOnly) {
+        selectLocalSeat(localSeat);
+        return;
+      }
+      const placement = agentThreadBinding(hostDirectory, principalId, thread);
+      const selection = { scopeKey: contextScopeKey, hostDirectory, remote, principalId, placement: thread };
+      const decision = resolveDirectAgentRemoteNavigation(selection);
+      if (decision.kind === "stock") {
+        selectRemoteHost(decision.environmentId, decision.threadId);
+        return;
+      }
+      const awaitingIdentity = placement && hostAwaitsIdentity(placement.host);
+      if (decision.kind === "hosts_settings" && !awaitingIdentity) {
+        openHostsSettings();
+        return;
+      }
+      const discovering = directoryPending || (!remoteId && desktopBridge && !localSeatsLoaded);
+      const connecting = findConnectingRemoteStockCandidate(selection);
+      if (discovering || connecting || awaitingIdentity || placement?.host.presenceKind === "connecting") {
+        if (!retry) {
+          conversationSeq.current++;
+          requestedSeat.current = null;
+          setPendingAgent({ scopeKey: contextScopeKey, originPathname: pathname, thread });
+        }
+        if (connecting) {
+          try { openRemoteStock(connecting); } catch { setPendingAgent(null); }
+        }
+        return;
+      }
+      if (placement && remoteId && (placement.host.presenceKind === "offline" ||
+          remote.some((entry) => entry.id === remoteId && entry.presence === "offline"))) {
+        conversationSeq.current++;
+        setPendingAgent(null);
+        toastManager.add({ type: "info", title: `${placement.host.label} is offline` });
+        return;
+      }
+      setPendingAgent(null);
+      toastManager.add({ type: "info", title: "This agent’s computer is unavailable" });
+    },
+    [contextScopeKey, desktopBridge, directoryPending, hostDirectory, localSeatFor, localSeatsLoaded,
+      agentThreads, openHostsSettings, pathname, remote, selectLocalSeat, selectRemoteHost],
+  );
+
+  useEffect(() => {
+    if (!pendingAgent) return;
+    if (pendingAgent.originPathname !== pathname) {
+      setPendingAgent(null);
+      return;
+    }
+    handleOpenDirectAgent(pendingAgent.thread, true);
+  }, [handleOpenDirectAgent, pathname, pendingAgent]);
+  useEffect(() => {
+    if (!pendingAgent) return;
+    const timeout = window.setTimeout(() => {
+      setPendingAgent(null);
+      toastManager.add({ type: "error", title: "Could not connect to this agent" });
+    }, STEADY_POLL_DELAY);
+    return () => window.clearTimeout(timeout);
+  }, [pendingAgent]);
 
   const channelAgentFor = useCallback<ChannelAgentResolver>((id) => {
     const key = id.toLowerCase();
     const tone = agentStatusFor(id)?.tone ?? null;
-    const agent = rosterByPrincipalId.get(key);
-    if (!contextScopeKey || !agent || agent.ownerUserId !== state.activeAccount?.userId) {
+    const thread = agentThreads.byPrincipalId.get(key);
+    if (!contextScopeKey || !thread) {
       return { tone, host: null, openThread: null };
     }
-    const label = resolveHostPresenceForPrincipal(id)?.label;
+    const label = thread.hostLabel;
     const host = label && !/[\/\\\x00-\x1f]/.test(label) ? label : null;
-    const seat = localSeatByPrincipalId.get(key);
-    const decision = resolveDirectAgentRemoteNavigation({
-      scopeKey: contextScopeKey, hostDirectory, remote, principalId: id,
-    });
-    const open = seat && !seat.channelWakeOnly ? () => selectLocalSeat(seat)
-      : decision.kind === "stock" ? () => selectRemoteHost(decision.environmentId, decision.threadId) : null;
-    const openThread = open && !liveThreadFor(id)?.thread.archivedAt ? () => {
-      if (contextScopeKeyRef.current === contextScopeKey) open();
-    } : null;
+    if (thread.channelOnly) return { tone, host, openThread: null };
+    const seat = localSeatFor(thread);
+    const selection = { scopeKey: contextScopeKey, hostDirectory, remote, principalId: id, placement: thread };
+    const canOpen = (seat && !seat.channelWakeOnly) ||
+      resolveDirectAgentRemoteNavigation(selection).kind === "stock" || findConnectingRemoteStockCandidate(selection);
+    const openThread = canOpen && !liveThreadFor(id)?.thread.archivedAt ? () => handleOpenDirectAgent(thread) : null;
     return { tone, host, openThread };
-  }, [agentStatusFor, contextScopeKey, hostDirectory, liveThreadFor, localSeatByPrincipalId, remote,
-    resolveHostPresenceForPrincipal, rosterByPrincipalId, selectLocalSeat, selectRemoteHost, state.activeAccount?.userId]);
-
-  const agentStatusActionFor = useCallback(
-    (principalId: string): (() => void) | null => {
-      const resolved = resolveHostPresenceForPrincipal(principalId);
-      if (
-        resolved &&
-        resolved.presenceKind !== "online" &&
-        resolved.presenceKind !== "connecting" &&
-        resolved.presenceKind !== "offline"
-      ) {
-        return openHostsSettings;
-      }
-      return null;
-    },
-    [openHostsSettings, resolveHostPresenceForPrincipal],
-  );
-
-  const hostFilterOptions = useMemo<readonly SidebarHostFilterOption[]>(
-    () =>
-      hostDirectory.hosts
-        // A host with no agent in this workspace has nothing to filter here.
-        .filter((host) => host.bindings.some((binding) => !binding.revokedAt))
-        .map((host) => ({ id: host.deviceId, label: host.label, isLocalMac: host.isLocalMac })),
-    [hostDirectory.hosts],
-  );
-
-  const activeDmPeerAgentId =
-    state.activeFeed?.kind === "conversation"
-      ? (state.conversations.find((conversation) => conversation.conversationId === state.activeFeed?.conversationId)?.peerAgentId ?? null)
-      : null;
-  const activeDmHost = activeDmPeerAgentId ? resolveHostPresenceForPrincipal(activeDmPeerAgentId) : null;
-  const stageMeta =
-    activeDmHost?.presenceKind === "not_paired" ? (
-      <Button
-        tone="quiet"
-        size="xs"
-        data-stage-pair-host=""
-        onClick={openHostsSettings}
-        className="text-needs-you-ink"
-      >
-        Pair {activeDmHost.label}
-      </Button>
-    ) : activeDmHost &&
-        activeDmHost.presenceKind !== "online" &&
-        activeDmHost.presenceKind !== "connecting" &&
-        activeDmHost.presenceKind !== "offline" ? (
-      <Button
-        tone="quiet"
-        size="xs"
-        data-stage-host-attention=""
-        onClick={openHostsSettings}
-        className="text-needs-you-ink"
-      >
-        {activeDmHost.presenceLabel}
-      </Button>
-    ) : undefined;
-
-  const handleOpenDirectAgent = useCallback(
-    (principalId: string) => {
-      const key = principalId.toLowerCase();
-      const localSeat = localSeatByPrincipalId.get(key);
-      if (localSeat) {
-        selectLocalSeat(localSeat);
-        return;
-      }
-      const remoteDecision = resolveDirectAgentRemoteNavigation({
-        scopeKey: contextScopeKey,
-        hostDirectory,
-        remote,
-        principalId,
-      });
-      if (remoteDecision.kind === "stock") {
-        selectRemoteHost(remoteDecision.environmentId, remoteDecision.threadId);
-        return;
-      }
-      if (remoteDecision.kind === "hosts_settings") {
-        setPendingRemoteSelection(null);
-        openHostsSettings();
-        return;
-      }
-      const connectingRemote = findConnectingRemoteStockCandidate({
-        scopeKey: contextScopeKey,
-        hostDirectory,
-        remote,
-        principalId,
-      });
-      if (connectingRemote) {
-        applySeatIntent({ kind: "leave" });
-        setPendingRemoteSelection({
-          scopeKey: contextScopeKey,
-          originPathname: pathname,
-          environmentId: connectingRemote.id,
-          threadId: connectingRemote.threadId,
-          principalId,
-        });
-        try {
-          openRemoteStock(connectingRemote);
-        } catch {
-          setPendingRemoteSelection(null);
-        }
-        return;
-      }
-      clearStockSeatSelection();
-      const existing = state.conversations.find((conversation) => conversation.peerAgentId === principalId);
-      if (existing) {
-        void runtime.controller.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
-        void navigate({ to: "/company/dms" });
-        return;
-      }
-      if (runtime.controller.openAgentDirectMessage) {
-        void runtime.controller.openAgentDirectMessage(principalId).then(() => {
-          void navigate({ to: "/company/dms" });
-        });
-        return;
-      }
-      void navigate({ to: "/company/dms" });
-    },
-    [
-      applySeatIntent,
-      clearStockSeatSelection,
-      contextScopeKey,
-      hostDirectory,
-      localSeatByPrincipalId,
-      navigate,
-      openHostsSettings,
-      pathname,
-      remote,
-      runtime,
-      selectLocalSeat,
-      selectRemoteHost,
-      state.conversations,
-    ],
-  );
+  }, [agentStatusFor, agentThreads, contextScopeKey, hostDirectory, liveThreadFor, localSeatFor, remote,
+    handleOpenDirectAgent]);
 
   const openNewAgentDialog = useCallback(() => {
     if (desktopBridge) {
@@ -1587,7 +1447,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       if (needsLocalSetup) {
         setDialogState({
           scopeKey: contextScopeKey,
-          addAgentMode: null,
           newNativeAgentOpen: false,
           localHostSetupOpen: true,
           openNewAgentAfterSetup: true,
@@ -1597,7 +1456,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       }
       setDialogState({
         scopeKey: contextScopeKey,
-        addAgentMode: null,
         newNativeAgentOpen: true,
         localHostSetupOpen: false,
         openNewAgentAfterSetup: false,
@@ -1605,31 +1463,11 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       });
       return;
     }
-    setDialogState({
-      scopeKey: contextScopeKey,
-      addAgentMode: "all",
-      newNativeAgentOpen: false,
-      localHostSetupOpen: false,
-      openNewAgentAfterSetup: false,
-      invitePersonOpen: false,
-    });
   }, [contextScopeKey, desktopBridge, localHostStatus, openHostsSettings]);
-
-  const openExistingAgentDialog = useCallback(() => {
-    setDialogState({
-      scopeKey: contextScopeKey,
-      addAgentMode: "existing",
-      newNativeAgentOpen: false,
-      localHostSetupOpen: false,
-      openNewAgentAfterSetup: false,
-      invitePersonOpen: false,
-    });
-  }, [contextScopeKey]);
 
   const openInvitePersonDialog = useCallback(() => {
     setDialogState({
       scopeKey: contextScopeKey,
-      addAgentMode: null,
       newNativeAgentOpen: false,
       localHostSetupOpen: false,
       openNewAgentAfterSetup: false,
@@ -1668,10 +1506,11 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
 
   const shellDialogActions = useMemo<CompanyShellDialogActions>(
     () => ({
-      openNewAgent: openNewAgentDialog,
-      openExistingAgent: openExistingAgentDialog,
+      ...(desktopBridge ? { openNewAgent: openNewAgentDialog } : {}),
       openInvitePerson: openInvitePersonDialog,
-      openDirectAgent: handleOpenDirectAgent,
+      agentStatusFor,
+      openThreadFor: (id) => channelAgentFor(id).openThread,
+      channelOnly: (id) => agentThreads.byPrincipalId.get(id.toLowerCase())?.channelOnly === true,
       openSettingsSection,
       renameAgent: renameAgentWithEngineSync,
       beginAgentRemoval: beginCompositeAgentRemoval,
@@ -1681,8 +1520,10 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     [
       archiveRemovedAgentThread,
       beginCompositeAgentRemoval,
-      handleOpenDirectAgent,
-      openExistingAgentDialog,
+      agentStatusFor,
+      channelAgentFor,
+      agentThreads,
+      desktopBridge,
       openInvitePersonDialog,
       openNewAgentDialog,
       openSettingsSection,
@@ -1692,7 +1533,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
 
   const activeNativeDirectAgent = useMemo(() => {
     if (matchingLocalThread) {
-      const activeSeat = stage.staged ?? pooledLocalMatch?.seat ?? null;
+      const activeSeat = pooledLocalMatch?.seat ?? stage.staged ?? null;
       if (activeSeat) {
         const seat = rosterByPrincipalId.get(activeSeat.seatId.toLowerCase());
         return { principalId: activeSeat.seatId, name: seat?.name ?? activeSeat.label };
@@ -1705,62 +1546,40 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     return null;
   }, [matchingLocalThread, pooledLocalMatch, remoteMatch, rosterByPrincipalId, stage.staged]);
 
-  const upstreamThreadShells = useMemo(
-    () => filterThreadPinningShells(threadShells, serverConfigs),
-    [serverConfigs, threadShells],
-  );
-  const upstreamThreadByKey = useMemo(
-    () => new Map(upstreamThreadShells.map((thread) => [`${thread.environmentId}\n${thread.id}`, thread])),
-    [upstreamThreadShells],
-  );
-  const upstreamAgentPrincipalIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (!contextScopeKey) return ids;
-    for (const entry of localStockEnvironments) {
-      if (
-        entry.kind === "seat" &&
-        entry.scopeKey === contextScopeKey &&
-        upstreamThreadByKey.has(`${entry.environmentId}\n${entry.threadId}`)
-      ) {
-        ids.add(entry.seatId.toLowerCase());
-      }
-    }
-    for (const entry of remote) {
-      if (
-        canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry }) &&
-        upstreamThreadByKey.has(`${entry.id}\n${entry.threadId}`)
-      ) {
-        ids.add(entry.seatId.toLowerCase());
-      }
-    }
-    return ids;
-  }, [contextScopeKey, hostDirectory, localStockEnvironments, remote, upstreamThreadByKey]);
-  const hasUpstreamThreads = useMemo(
-    () => upstreamThreadShells.some((thread) => thread.archivedAt === null),
-    [upstreamThreadShells],
-  );
+  const pendingThreads = threadsAwaitingShell(agentThreads, (environmentId, threadId) =>
+    liveThreadByKey.has(`${environmentId}\n${threadId}`),
+  ).map((thread) => {
+    const agent = rosterByPrincipalId.get(thread.principalId.toLowerCase());
+    if (!agent) return null;
+    const computer = resolveHostPresenceForPrincipal(thread.principalId, thread);
+    const waiting = pendingAgent && threadPlacementKey(pendingAgent.thread) === threadPlacementKey(thread);
+    const presence = waiting ? "connecting" : computer?.presenceKind ?? "connecting";
+    const active = activeNativeDirectAgent?.principalId === thread.principalId && routeThread === thread.threadId &&
+      (thread.remoteId ? routeEnvironment === thread.remoteId : matchingLocalThread);
+    const label = failedSeatId === thread.principalId ? "Unavailable" :
+      waiting || presence === "connecting" ? "Connecting" : presence === "online" ? null : computer?.presenceLabel;
+    return (
+      <li key={threadPlacementKey(thread)} className="list-none">
+        <button type="button" data-pending-thread="" aria-current={active ? "page" : undefined}
+          className="flex w-full min-w-0 flex-col gap-0.5 rounded-row px-2 py-1.5 text-left text-sm hover:bg-subtle aria-[current=page]:bg-active"
+          onClick={() => handleOpenDirectAgent(thread)}>
+          <span className="flex w-full min-w-0 items-baseline justify-between gap-2">
+            <span className="truncate font-medium">{agent.name}</span>
+            {label && <span className="shrink-0 text-xs text-ink-muted">{label}</span>}
+          </span>
+          <span data-slot="sidebar-agent-host" data-agent-host-label={thread.hostLabel}
+            data-host-presence={presence} className="truncate text-xs text-ink-muted">{thread.hostLabel}</span>
+        </button>
+      </li>
+    );
+  });
 
   const resolvePrincipalIdForThreadRef = useCallback(
     (ref: { readonly environmentId: string; readonly threadId: string }): string | null => {
-      if (!contextScopeKey) return null;
-      const local = localStockEnvironments.find(
-        (entry) =>
-          entry.kind === "seat" &&
-          entry.scopeKey === contextScopeKey &&
-          entry.environmentId === ref.environmentId &&
-          entry.threadId === ref.threadId,
-      );
-      if (local) return local.seatId;
-      const remoteEntry = remote.find(
-        (entry) =>
-          entry.id === ref.environmentId &&
-          entry.threadId === ref.threadId &&
-          canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry }),
-      );
-      if (remoteEntry) return remoteEntry.seatId;
-      return null;
+      const placement = agentThreads.environments.get(ref.environmentId);
+      return placement?.threadId === ref.threadId ? placement.principalId : null;
     },
-    [contextScopeKey, hostDirectory, localStockEnvironments, remote],
+    [agentThreads.environments],
   );
 
   useEffect(() => registerCommonSwarmNewAgentHandler(openNewAgentDialog), [openNewAgentDialog]);
@@ -1776,21 +1595,15 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration) !== contextScopeKey) return null;
     const { controller } = runtime;
     const agent = controller.getState().roster.find((seat) => seat.principalId === principalId);
-    if (!agent || agent.transport !== "local") return null;
-    const owner = agent.ownerUserId === pinned.userId;
-    const placement = remote.find((entry) => entry.id === ref.environmentId && entry.threadId === ref.threadId);
-    if (!placement && seats.some((seat) =>
-      seat.seatId === principalId && seat.threadId === ref.threadId && seat.channelWakeOnly)) return null;
-    const host = hostDirectory.hosts.find((entry) =>
-      placement ? entry.deviceId === placement.hostId : entry.isLocalMac);
-    const hostLabel = owner ? host?.label ?? (placement ? null : "This Mac") : null;
+    if (!agent || agent.ownerUserId !== pinned.userId || agent.transport !== "local" || agent.isThreadAgent === false) return null;
+    const hostLabel = agentThreads.environments.get(ref.environmentId)?.hostLabel;
     const isCurrent = () => {
       const live = controller.getState();
       return contextScopeKeyRef.current === contextScopeKey && pinned.isCurrent(pinned.workspaceId) &&
         live.activeAccount?.loginId === pinned.loginId && live.activeAccount.userId === pinned.userId &&
         live.activeWorkspaceId === pinned.workspaceId && resolveThreadRef.current(ref) === principalId &&
         live.roster.some((seat) => seat.principalId === principalId && seat.ownerUserId === agent.ownerUserId &&
-          seat.name === agent.name && seat.transport === "local");
+          seat.name === agent.name && seat.transport === "local" && seat.isThreadAgent !== false);
     };
     if (!isCurrent()) return null;
     return threadChannelMenu({
@@ -1808,12 +1621,13 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     ) => void
   >(() => {});
   threadMenuActionImplRef.current = (action, threadRef) => {
-    if (action === "cs-agent-settings") {
-      actions.selectSection("roster");
-      return;
-    }
     const principalId = resolvePrincipalIdForThreadRef(threadRef);
     if (!principalId) return;
+    if (action === "cs-agent-settings") {
+      clearStockSeatSelection();
+      void navigate({ to: "/company/roster", search: { agent: principalId } });
+      return;
+    }
     if (action === "cs-copy-agent-link") {
       const location = typeof window === "undefined" ? null : window.location;
       const link = navAgentLink(principalId, location, import.meta.env.BASE_URL);
@@ -1826,9 +1640,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       });
       return;
     }
-    if (action === "cs-open-dm") {
-      actions.openAgentDirectMessage?.(principalId);
-    } else if (action === "cs-remove-agent") {
+    if (action === "cs-remove-agent") {
       actions.removeAgent?.(principalId, null, threadRef);
     }
   };
@@ -1930,12 +1742,14 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     };
   }, [contextScopeKey]);
 
-  const activeAgentNames = useMemo(() => state.roster.map((seat) => seat.name), [state.roster]);
-
-  const effectiveSection = routeSectionForPathname(pathname, state.section);
+  const effectiveSection = matchingThread ? "channels" : routeSectionForPathname(pathname, state.section);
+  const conversations = useMemo(
+    () => state.conversations.filter((dm) => isPeopleConversation(dm, state.activeAccount?.userId)),
+    [state.conversations, state.activeAccount?.userId],
+  );
   const shellState = useMemo(
-    () => (state.section === effectiveSection ? state : { ...state, section: effectiveSection }),
-    [effectiveSection, state],
+    () => ({ ...state, section: effectiveSection, roster: agentThreads.roster, conversations }),
+    [effectiveSection, state, agentThreads.roster, conversations],
   );
   const feed = state.activeFeed;
   const activeChannel = pathname === "/company/channels" && contextScopeKey && feed?.kind === "channel"
@@ -1950,12 +1764,14 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   return (
     <OwnerHostDirectoryProvider value={ownerDirectoryValue}>
       <CompanyShellActionsProvider value={shellDialogActions}>
+      <CompanyWorkspace runtime={runtime} state={shellState}>
       <ChannelAgentProvider value={channelAgentFor}>
       <ChannelToolsProvider value={channelTools}>
+      <LazyCommandPalette threads={agentThreads}>
       <AppShell
         channelLead={activeChannel && <ChannelLeadControl key={channelScope} channel={activeChannel}
-          state={state} access={channelAccess} viewerRole={channelViewerRole(state)} />}
-        headerActions={activeChannel && <ChannelHeaderActions key={channelScope} channel={activeChannel} state={state} controller={runtime.controller} />}
+          state={shellState} access={channelAccess} viewerRole={channelViewerRole(state)} />}
+        headerActions={activeChannel && <ChannelHeaderActions key={channelScope} channel={activeChannel} state={shellState} controller={runtime.controller} />}
         state={shellState}
         actions={actions}
         invitationCount={0}
@@ -1963,21 +1779,14 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         liveOverview={liveOverview}
         scopeKey={contextScopeKey}
         agentStatusFor={agentStatusFor}
-        agentHostFor={agentHostFor}
-        agentDetailFor={agentDetailFor}
-        agentStatusActionFor={agentStatusActionFor}
-        hostFilterOptions={hostFilterOptions}
-        excludedAgentPrincipalIds={upstreamAgentPrincipalIds}
-        hasUpstreamThreads={hasUpstreamThreads}
-        stageMeta={stageMeta}
+        agentThreads={agentThreads}
+        pendingThreads={pendingThreads}
         hideInvitations
         extraNavItems={extraNavItems}
         navParts={STOCK_NAV_PARTS}
         footerExtra={<DesktopUpdateControl />}
-        onOpenDirectAgent={handleOpenDirectAgent}
         onOpenDirectPerson={handleOpenDirectPerson}
-        onAddNewAgent={openNewAgentDialog}
-        onAddExistingAgent={openExistingAgentDialog}
+        {...(desktopBridge ? { onAddNewAgent: openNewAgentDialog } : {})}
         onInvitePerson={openInvitePersonDialog}
         rawStage={rawStage}
         showSidebar={showSidebar}
@@ -1985,8 +1794,10 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       >
         {stageContent}
       </AppShell>
+      </LazyCommandPalette>
       </ChannelToolsProvider>
       </ChannelAgentProvider>
+      </CompanyWorkspace>
 
       {desktopBridge && activeDialogs.localHostSetupOpen ? (
         <Suspense fallback={null}>
@@ -2005,7 +1816,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
               if (activeDialogs.openNewAgentAfterSetup) {
                 setDialogState({
                   scopeKey: contextScopeKey,
-                  addAgentMode: null,
                   newNativeAgentOpen: true,
                   localHostSetupOpen: false,
                   openNewAgentAfterSetup: false,
@@ -2028,6 +1838,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       {desktopBridge && activeDialogs.newNativeAgentOpen ? (
         <Suspense fallback={null}>
           <LazyNewNativeAgentDialog
+            providerIcon={StockProviderIcon}
             open={activeDialogs.newNativeAgentOpen}
             bridge={desktopBridge}
             hostStatus={localHostStatus}
@@ -2036,16 +1847,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
             workspaceId={state.activeWorkspaceId}
             workspaceName={activeWorkspaceName}
             onLaunched={handleNativeAgentLaunched}
-            onConnectExternal={() =>
-              setDialogState({
-                scopeKey: contextScopeKey,
-                addAgentMode: "all",
-                newNativeAgentOpen: false,
-                localHostSetupOpen: false,
-                openNewAgentAfterSetup: false,
-                invitePersonOpen: false,
-              })
-            }
             onClose={() =>
               setDialogState((prev) => ({
                 ...prev,
@@ -2053,34 +1854,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
                 newNativeAgentOpen: false,
               }))
             }
-          />
-        </Suspense>
-      ) : null}
-
-      {activeDialogs.addAgentMode !== null ? (
-        <Suspense fallback={null}>
-          <LazyAddAgentDialog
-            open={activeDialogs.addAgentMode !== null}
-            mode={activeDialogs.addAgentMode ?? "all"}
-            onClose={() =>
-              setDialogState((prev) => ({
-                ...prev,
-                scopeKey: contextScopeKey,
-                addAgentMode: null,
-              }))
-            }
-            onBegin={() => runtime.controller.beginAgentAdd()}
-            onAdded={async () => {
-              setDirectoryRefreshVersion((v) => v + 1);
-              await runtime.controller.refreshPeople();
-            }}
-            onBeginConnect={() => runtime.controller.beginAgentConnect()}
-            workspaceId={state.activeWorkspaceId}
-            workspaceName={activeWorkspaceName}
-            email={state.activeAccount?.email ?? null}
-            agentNames={activeAgentNames}
-            opensAppLinks={!desktopBridge}
-            onLaunchNewAgent={desktopBridge ? openNewAgentDialog : undefined}
           />
         </Suspense>
       ) : null}

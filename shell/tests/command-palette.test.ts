@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   FILE_CONTENT_WARNING,
-  type AgentSeatRecord,
   type ChannelRecord,
   type ConversationRecord,
   type TodoItem,
@@ -30,13 +29,13 @@ const CHANNELS: readonly ChannelRecord[] = [
 
 const CONVERSATIONS: readonly ConversationRecord[] = [
   { conversationId: "dm-builder", kind: "dm", title: "Builder", participantNames: ["Builder"], peerAgentId: "a-builder", unreadCount: 0, lastActivityAt: null },
-  { conversationId: "dm-dev", kind: "dm", title: "Dev Raman", participantNames: ["Dev Raman"], unreadCount: 2, lastActivityAt: null },
+  { conversationId: "dm-dev", kind: "dm", peerUserId: "u-dev", title: "Dev Raman", participantNames: ["Dev Raman"], unreadCount: 2, lastActivityAt: null },
 ];
 
-const ROSTER: readonly AgentSeatRecord[] = [
-  { principalId: "a-reviewer", name: "Reviewer", ownerUserId: "u-dev", transport: "hosted_mcp", model: "claude" },
-  { principalId: "a-builder", name: "Builder", ownerUserId: "u-maya", transport: "local", model: "claude" },
-];
+const MEMBERS = [
+  { userId: "u-dev", displayName: "Dev Raman", role: "member", email: null, revokedAt: null },
+  { userId: "u-sam", displayName: "Sam", role: "member", email: null, revokedAt: null },
+] as const;
 
 const FILES: readonly WorkspaceFileRecord[] = [
   {
@@ -91,7 +90,7 @@ test("buildPaletteItems orders default jump list cleanly, hides archived channel
     activeFeed: { kind: "channel", channelId: "ch-general" },
     channels: CHANNELS,
     conversations: CONVERSATIONS,
-    roster: ROSTER,
+    members: MEMBERS,
     files: FILES,
     todos: TODOS,
   });
@@ -113,8 +112,13 @@ test("buildPaletteItems orders default jump list cleanly, hides archived channel
   // Unread DM first.
   assert.deepEqual(
     initial.groups[1]!.items.map((i) => i.label),
-    ["Dev Raman", "Builder"],
+    ["Dev Raman"],
   );
+  assert.equal(filterPaletteGroups(items, "Builder").flat.length, 0);
+  assert.equal(filterPaletteGroups(items, "Dev Raman").flat.length, 1);
+  assert.deepEqual(filterPaletteGroups(items, "Sam").flat.map((item) => item.target), [
+    { type: "person", userId: "u-sam" },
+  ]);
   // Active markers set accurately.
   assert.equal(initial.groups[0]!.items[0]!.active, true);
   assert.equal(initial.groups[2]!.items[0]!.active, true);
@@ -133,7 +137,6 @@ test("buildPaletteItems orders default jump list cleanly, hides archived channel
     activeFeed: null,
     channels: [],
     conversations: [],
-    roster: [],
     files: [],
     todos: [],
   });
@@ -148,7 +151,7 @@ test("filterPaletteGroups searches across all groups with multi-token matching a
     activeFeed: null,
     channels: CHANNELS,
     conversations: CONVERSATIONS,
-    roster: ROSTER,
+    members: MEMBERS,
     files: FILES,
     todos: TODOS,
   });
@@ -180,7 +183,6 @@ test("filterPaletteGroups searches across all groups with multi-token matching a
       { channelId: "c4", conversationId: "c4", name: "plan", slug: "plan", isGeneral: false, isPrivate: false, unreadCount: 0, archivedAt: null },
     ],
     conversations: [],
-    roster: [],
     files: [],
     todos: [],
   });

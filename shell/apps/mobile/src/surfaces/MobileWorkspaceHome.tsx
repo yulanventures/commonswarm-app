@@ -23,11 +23,12 @@ import IconX from "@tabler/icons-react-native/IconX";
 import { CommonSwarmWordmark } from "../upstream-shims/components/CommonSwarmWordmark.tsx";
 import { useCommonSwarmAuth } from "../upstream-shims/features/cloud/CloudAuthProvider.tsx";
 import { resolveMobileTabBadges, type MobileFeedListItem } from "../lib/mobile-surfaces-model.ts";
-import type { InboxRow, InboxTarget } from "../lib/mobile-inbox.ts";
+import { groupAgentRows, type InboxRow, type InboxTarget } from "../lib/mobile-inbox.ts";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
 
 export interface DirectoryProps {
-  section: "home" | "dms";
+  section: "home" | "dms" | "agents";
+  onShowThreads?: () => void;
   visit: number;
   onNavigate: (page: "settings" | "waiting" | "files") => void;
 }
@@ -59,6 +60,8 @@ export function MobileWorkspaceHome(
     onSelect: (target: ActiveFeedTarget) => void;
     onDm: (target: InboxTarget) => void;
     openingDm: boolean;
+    discovering: boolean;
+    pendingEnvironmentId?: string;
     onCreate: (name: string) => Promise<void>;
     onRefresh: () => void;
     refreshing: boolean;
@@ -82,7 +85,10 @@ export function MobileWorkspaceHome(
   const [name, setName] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [slow, setSlow] = useState(false);
-  const loading = Boolean(state?.loading && !state.listsLoaded);
+  const loading = Boolean(
+    (state?.loading && !state.listsLoaded) ||
+    (props.section !== "home" && props.discovering && !props.dms.some((row) => row.agent)),
+  );
   useEffect(() => {
     setSlow(false);
     if (!loading) return;
@@ -95,7 +101,8 @@ export function MobileWorkspaceHome(
   const account = authState.activeAccount;
   const initial = (account?.label || account?.email || "Me").trim().slice(0, 1).toUpperCase();
   const home = props.section === "home";
-  const badges = resolveMobileTabBadges(state);
+  const agents = props.section === "agents";
+  const badges = resolveMobileTabBadges(state, props.dms);
   const match = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
   const visible = (item: MobileFeedListItem) =>
     (!unread || item.unreadCount > 0) && match(item.title);
@@ -104,10 +111,17 @@ export function MobileWorkspaceHome(
   const regular = channels.filter((c) => !c.isStarred);
   const dms = props.dms.filter(
     (row) =>
-      (!unread || row.unreadCount > 0) && (match(row.title) || (row.detail && match(row.detail))),
+      (!agents || row.agent) &&
+      (!unread || row.unreadCount > 0) &&
+      (match(row.title) ||
+        (row.detail && match(row.detail)) ||
+        (row.computer && match(row.computer.label))),
   );
+  const groups = groupAgentRows(agents ? dms : []);
   const contacts =
-    !home && (picking || query.trim()) ? props.contacts.filter((row) => match(row.title)) : [];
+    !home && !agents && (picking || query.trim())
+      ? props.contacts.filter((row) => match(row.title))
+      : [];
   const problem =
     props.actionError ??
     error ??
@@ -115,6 +129,15 @@ export function MobileWorkspaceHome(
     (state?.error && !state.listsLoaded ? "Could not load this workspace." : null);
   const feed = (item: MobileFeedListItem | InboxRow) => {
     const channel = "isPrivate" in item;
+    const connecting =
+      !channel &&
+      item.target.kind === "thread" &&
+      item.target.binding.environmentId === props.pendingEnvironmentId;
+    const detail = channel
+      ? null
+      : [!agents && item.computer?.label, connecting ? "Connecting" : item.detail]
+          .filter(Boolean)
+          .join(" · ");
     const Icon = channel && item.isPrivate ? IconLock : IconHash;
     const color = item.unreadCount ? "#f0f0ed" : "#c5ccd6";
     return (
@@ -132,7 +155,7 @@ export function MobileWorkspaceHome(
           <Icon size={20} color={color} />
         ) : item.agent ? (
           <View style={styles.avatar}>
-            <IconRobot size={18} color={item.target.kind === "thread" ? "#d6f25c" : "#8ab2ff"} />
+            <IconRobot size={18} color="#d6f25c" />
           </View>
         ) : (
           <View style={styles.avatar}>
@@ -146,13 +169,17 @@ export function MobileWorkspaceHome(
           >
             {channel ? item.title.slice(1) : item.title}
           </Text>
-          {!channel && item.detail ? (
+          {detail ? (
             <Text numberOfLines={1} style={{ fontSize: 13, color: "#969ba5" }}>
-              {item.detail}
+              {detail}
             </Text>
           ) : null}
         </View>
-        {item.unreadCount > 0 ? <Text style={styles.count}>{item.unreadCount}</Text> : null}
+        {connecting ? (
+          <ActivityIndicator color="#d6f25c" />
+        ) : item.unreadCount > 0 ? (
+          <Text style={styles.count}>{item.unreadCount}</Text>
+        ) : null}
       </Pressable>
     );
   };
@@ -255,7 +282,13 @@ export function MobileWorkspaceHome(
                 style={styles.input}
                 value={query}
                 onChangeText={setQuery}
-                placeholder={home ? "Find a channel or DM" : "Find a person or agent"}
+                placeholder={
+                  home
+                    ? "Find a channel or DM"
+                    : agents
+                      ? "Find an agent or computer"
+                      : "Find a person or agent"
+                }
                 placeholderTextColor="#969ba5"
               />
             ) : null}
@@ -339,7 +372,33 @@ export function MobileWorkspaceHome(
                 ) : null}
               </Group>
             ) : null}
-            {!home && props.contacts.length && !query ? (
+            {agents ? (
+              <>
+                <View style={styles.row}>
+                  <Text accessibilityRole="header" style={styles.heading}>
+                    Agents
+                  </Text>
+                  {props.onShowThreads ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={props.onShowThreads}
+                      style={styles.button}
+                    >
+                      <Text style={styles.accent}>All threads</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+                {[...groups].map(([deviceId, group]) => (
+                  <Group key={deviceId} title={group.title}>
+                    {group.rows.map(feed)}
+                  </Group>
+                ))}
+                {!dms.length && !query && !loading && !problem ? (
+                  <Text style={styles.empty}>No agent threads in this workspace</Text>
+                ) : null}
+              </>
+            ) : null}
+            {!home && !agents && props.contacts.length && !query ? (
               <Pressable
                 accessibilityRole="button"
                 onPress={() => {
@@ -358,7 +417,7 @@ export function MobileWorkspaceHome(
               </Pressable>
             ) : null}
             {contacts.length ? <Group title="People">{contacts.map(feed)}</Group> : null}
-            {dms.length || (!home && !query && !contacts.length) ? (
+            {!agents && (dms.length || (!home && !query && !contacts.length)) ? (
               <Group title="Direct messages">
                 {dms.map(feed)}
                 {!dms.length && !loading && !problem ? (

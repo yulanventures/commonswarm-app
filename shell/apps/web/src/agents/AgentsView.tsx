@@ -57,12 +57,12 @@ export interface AgentsViewProps {
   readonly onBeginRemoval: (principalId: string) => AgentRemovalQuestion;
   /** Unified Stage 2 beacon + Stage 1 live status indicator resolver. */
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
-  /** Returns a click handler jumping straight to an agent's active live thread (or DM), or null. */
+  /** Returns a click handler jumping straight to an agent's thread, or null. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
-  /** Opens the Add Agent dialog. */
+  /** Starts a native agent thread. */
   readonly onAddAgent?: () => void;
-  /** Opens a direct native thread or DM for the clicked agent row. */
-  readonly onOpenAgent?: (principalId: string) => void;
+  readonly linkedAgentId?: string | null;
+  readonly channelOnly?: (principalId: string) => boolean;
   /** Called once after cloud removal is confirmed (for archiving any bound engine thread). */
   readonly onAgentRemoved?: (removed: { readonly agent: AgentSeatRecord; readonly scope: AgentRemovalScope }) => void | Promise<void>;
 }
@@ -77,7 +77,7 @@ const CLOCK_TICK_MS = 5000;
 /** The server's rule for an agent's name is 1 to 80 characters; the field allows no more. */
 const AGENT_NAME_MAX = 80;
 
-function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, onReload, onAskRemove, onOpenDm, onOpenStatus }: {
+function AgentRow({ agent, linked, tools, detail, status, doing, mayManage, onRename, onReload, onAskRemove, onOpenThread, channelOnly }: {
   readonly agent: AgentSeatRecord;
   readonly tools: ReturnType<typeof seatToolsForAgent>;
   readonly detail: ReturnType<typeof agentRosterDetail> | undefined;
@@ -90,11 +90,18 @@ function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, on
   readonly onReload: () => Promise<void>;
   /** Open the removal question. The button that asked is passed so focus can return to it. */
   readonly onAskRemove: (opener: HTMLElement | null) => void;
-  /** Opens the agent's live DM thread when owned and bound to an enrolled host. */
-  readonly onOpenDm?: (() => void) | null;
-  /** Opens the agent's active live host thread (or DM) when clicking its status indicator. */
-  readonly onOpenStatus?: (() => void) | null;
+  /** Opens the agent's thread when owned and bound to an enrolled host. */
+  readonly onOpenThread: (() => void) | null;
+  /** The host limits this thread to channels. */
+  readonly channelOnly: boolean;
+  readonly linked: boolean;
 }) {
+  const row = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!linked || !row.current) return;
+    row.current.focus({ preventScroll: true });
+    row.current.scrollIntoView({ block: "nearest" });
+  }, [linked]);
   const [changingTools, setChangingTools] = useState(false);
   const [toolsFailure, setToolsFailure] = useState<string | null>(null);
   const changeTools = async (enabled: boolean, wake = false) => {
@@ -150,7 +157,7 @@ function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, on
   };
 
   return (
-    <li data-slot="agent-row" data-status={status?.kind ?? "unknown"} data-attention={status?.attention ? "" : undefined}>
+    <li ref={row} tabIndex={-1} data-slot="agent-row" data-linked-agent={linked ? agent.principalId : undefined} data-status={status?.kind ?? "unknown"} data-attention={status?.attention ? "" : undefined}>
       <span data-slot="seat-indicator" data-shape={status?.indicator ?? "ring"} data-status={status?.kind ?? "unknown"} aria-hidden="true" />
       <Avatar id={agent.principalId} name={agent.name} size="xs" shape="tile" />
       {renaming ? (
@@ -187,13 +194,13 @@ function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, on
         </form>
       ) : (
         <>
-          {onOpenDm ? (
+          {onOpenThread ? (
             <button
               type="button"
-              data-slot="agent-open-dm"
-              data-open-agent-dm={agent.principalId}
+              data-slot="agent-open-thread"
+              data-open-agent-thread={agent.principalId}
               aria-label={identity}
-              onClick={onOpenDm}
+              onClick={onOpenThread}
             >
               {agent.name}
             </button>
@@ -249,13 +256,13 @@ function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, on
           <span data-slot="agent-doing" title={doing ?? undefined}>
             {doing}
           </span>
-          {status?.line && onOpenStatus ? (
+          {channelOnly ? <span data-slot="agent-status">Channels only</span> : status?.line && onOpenThread ? (
             <button
               type="button"
               data-slot="agent-status"
               data-interactive=""
               aria-label={`Open ${agent.name}'s live thread (${status.line})`}
-              onClick={onOpenStatus}
+              onClick={onOpenThread}
             >
               {status.line}
             </button>
@@ -322,7 +329,7 @@ export function AgentsView(props: AgentsViewProps) {
       <>
         <StageNotice
           title="No agents here yet"
-          action={props.onAddAgent ? { label: "Add agent", onSelect: props.onAddAgent } : undefined}
+          action={props.onAddAgent ? { label: "New agent", onSelect: props.onAddAgent } : undefined}
         />
         {removal}
       </>
@@ -355,7 +362,7 @@ export function AgentsView(props: AgentsViewProps) {
           {props.onAddAgent ? (
             <div className="flex items-center justify-end">
               <Button tone="primary" size="sm" data-slot="agents-add-button" onClick={props.onAddAgent}>
-                Add agent
+                New agent
               </Button>
             </div>
           ) : null}
@@ -388,6 +395,7 @@ export function AgentsView(props: AgentsViewProps) {
                       <AgentRow
                         key={agent.principalId}
                         agent={agent}
+                        linked={agent.principalId === props.linkedAgentId}
                         tools={seatToolsForAgent(agent, viewerUserId, props.seatTools)}
                         detail={props.detailFor?.(agent)}
                         status={resolveRowStatus(agent)}
@@ -399,8 +407,8 @@ export function AgentsView(props: AgentsViewProps) {
                           returnFocus.current = opener;
                           ask(props.onBeginRemoval(agent.principalId), props.workspaceName, agent);
                         }}
-                        onOpenDm={props.onOpenAgent ? () => props.onOpenAgent!(agent.principalId) : null}
-                        onOpenStatus={agentStatusActionFor?.(agent.principalId) ?? null}
+                        channelOnly={props.channelOnly?.(agent.principalId) === true}
+                        onOpenThread={agentStatusActionFor?.(agent.principalId) ?? null}
                       />
                     );
                   })}

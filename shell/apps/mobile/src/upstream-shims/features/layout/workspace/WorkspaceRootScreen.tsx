@@ -1,6 +1,5 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Pressable, StatusBar, Text, View } from "react-native";
-import { useNavigation } from "@react-navigation/native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
 import IconHome from "@tabler/icons-react-native/IconHome";
@@ -13,7 +12,14 @@ import IconPlus from "@tabler/icons-react-native/IconPlus";
 
 import { NativeStackScreenOptions } from "../../../native/StackHeader";
 import { useAtomValue } from "@effect/atom-react";
-import { steadyNavigationThreadShellsAtom } from "../../../state/threads";
+import {
+  staleThreadRowEnvironmentIdsAtom,
+  steadyNavigationThreadShellsAtom,
+} from "../../../state/threads";
+import {
+  hasUnseenCompletion,
+  resolveThreadListRowStatus,
+} from "@stock/client-runtime/state/thread-status";
 import { useSelectWorkspaceDetail } from "./useSelectWorkspaceDetail";
 import { useWorkspaceState } from "../../../state/workspace";
 import { HomeRouteScreen } from "../../home/HomeRouteScreen";
@@ -31,7 +37,7 @@ import {
 import { WorkspaceToolbar } from "./WorkspaceToolbar";
 import { resolveMobileTabBadges } from "../../../../lib/mobile-surfaces-model.ts";
 import { MobileBrainFilesView } from "../../../../surfaces/MobileBrainFilesView.tsx";
-import { MobileChannelsView } from "../../../../surfaces/MobileChannelsView.tsx";
+import { MobileChannelsView, useMobileInbox } from "../../../../surfaces/MobileChannelsView.tsx";
 import { MobileWaitingView } from "../../../../surfaces/MobileWaitingView.tsx";
 import { useCommonSwarmAuth } from "../../cloud/CloudAuthProvider.tsx";
 
@@ -52,35 +58,53 @@ const stockLabels = {
 };
 
 function WorkspaceRootContent() {
-  const navigation = useNavigation();
   const selectDetail = useSelectWorkspaceDetail();
   const threadShells = useAtomValue(steadyNavigationThreadShellsAtom);
+  const syncing = useAtomValue(staleThreadRowEnvironmentIdsAtom);
+  const directory = useMobileInbox(
+    useMemo(
+      () =>
+        threadShells.map((thread) => ({
+          environmentId: thread.environmentId,
+          id: thread.id,
+          title: thread.title,
+          updatedAt: thread.updatedAt,
+          unread:
+            !syncing.has(thread.environmentId) &&
+            resolveThreadListRowStatus(thread) === "ready" &&
+            hasUnseenCompletion(thread),
+        })),
+      [threadShells, syncing],
+    ),
+  );
   const { startNewTask } = useAdaptiveWorkspaceLayout();
   const insets = useSafeAreaInsets();
   const keyboardHeight = useKeyboardState((keyboard) => keyboard.height);
   const workspace = useWorkspaceTabs()!;
   const controls = useWorkspaceTabControls()!;
-  const { host, workspaceState, stockStatus, refreshHosts } = useCommonSwarmAuth();
+  const { host, workspaceState, refreshHosts } = useCommonSwarmAuth();
   const [surface, setSurface] = useState<Surface>("home");
+  const [showThreads, setShowThreads] = useState(false);
   const [homeVisit, setHomeVisit] = useState(0);
   const { state } = useWorkspaceState();
-  const badges = resolveMobileTabBadges(workspaceState);
+  const badges = resolveMobileTabBadges(workspaceState, directory.inbox.rows);
   const stockTab = workspace.state.selectedTab;
   const stockPage = surface === "agents" && stockTab !== "threads";
-  const threads =
-    surface === "agents" && !stockPage && state.hasConnections && !state.isLoadingConnections;
+  const hasThreads = state.hasConnections && !state.isLoadingConnections;
+  const threads = surface === "agents" && !stockPage && showThreads && hasThreads;
   const nativeHeader = threads || stockPage;
   const select = (next: Surface) => {
     setSurface(next);
+    setShowThreads(false);
     if (next === "agents") {
       controls.dispatch({ type: "select", tab: "threads" });
-      refreshHosts();
-    } else if (next === "waiting") {
+    }
+    if (next === "waiting") {
       void host?.controller.refreshWaiting({ ifIdle: true }).catch(() => {});
     } else if (next === "brain" || next === "files") {
       void host?.controller.refreshFiles().catch(() => {});
-    } else if (next === "home" || next === "dms") {
-      if (next === "dms") {
+    } else if (next === "home" || next === "dms" || next === "agents") {
+      if (next !== "home") {
         refreshHosts();
         void host?.controller.refreshPeople({ ifIdle: true }).catch(() => {});
       }
@@ -88,8 +112,9 @@ function WorkspaceRootContent() {
       void host?.controller.refreshConversations().catch(() => {});
     }
   };
-  const stockTitle =
-    stockPage && stockTab in stockLabels
+  const stockTitle = threads
+    ? "All threads"
+    : stockPage && stockTab in stockLabels
       ? stockLabels[stockTab as keyof typeof stockLabels]
       : "Agents";
 
@@ -115,10 +140,10 @@ function WorkspaceRootContent() {
           paddingRight: insets.right,
         }}
       >
-        {stockPage || surface === "settings" ? (
+        {stockPage || threads || surface === "settings" ? (
           <Pressable
             accessibilityRole="button"
-            onPress={() => select(stockPage ? "settings" : "home")}
+            onPress={() => select(threads ? "agents" : stockPage ? "settings" : "home")}
             style={{
               flexDirection: "row",
               alignItems: "center",
@@ -129,20 +154,22 @@ function WorkspaceRootContent() {
           >
             <IconChevronLeft color="#d6f25c" size={22} />
             <Text style={{ color: "#f0f0ed", fontSize: 17, fontWeight: "700" }}>
-              {stockPage ? "Back to Settings" : "Settings"}
+              {threads ? "Agents" : stockPage ? "Back to Settings" : "Settings"}
             </Text>
           </Pressable>
         ) : null}
         <View style={{ flex: 1 }}>
           <SafeAreaInsetsContext value={{ ...insets, bottom: 0 }}>
-            {surface === "home" || surface === "dms" ? (
+            {surface === "home" ||
+            surface === "dms" ||
+            (surface === "agents" && !stockPage && !threads) ? (
               <MobileChannelsView
                 section={surface}
                 visit={homeVisit}
                 onNavigate={select}
-                threadShells={threadShells}
+                directory={directory}
                 onOpenThread={(params) => selectDetail({ name: "Thread", params })}
-                onOpenHosts={() => navigation.navigate("SettingsEnvironments")}
+                onShowThreads={hasThreads ? () => setShowThreads(true) : undefined}
               />
             ) : surface === "waiting" ? (
               <MobileWaitingView />
@@ -161,33 +188,8 @@ function WorkspaceRootContent() {
               <IssuesScreen />
             ) : stockTab === "usage" || stockTab === "workflows" ? (
               <WorkspaceExtraTab tab={stockTab} />
-            ) : threads ? (
-              <HomeRouteScreen />
             ) : (
-              <View style={{ padding: 18, gap: 12 }}>
-                <Text style={{ color: "#f0f0ed", fontSize: 22, fontWeight: "700" }}>Agents</Text>
-                <Text style={{ color: "#c5ccd6", fontSize: 16 }}>
-                  {stockStatus.pairedCount
-                    ? "Waiting for an agent host to connect"
-                    : "No connected agent hosts"}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => navigation.navigate("SettingsEnvironments")}
-                  style={{ minHeight: 48, justifyContent: "center" }}
-                >
-                  <Text style={{ color: "#d6f25c", fontSize: 16, fontWeight: "600" }}>
-                    Hosts &amp; Pairing
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={refreshHosts}
-                  style={{ minHeight: 44 }}
-                >
-                  <Text style={{ color: "#8ab2ff", fontSize: 16 }}>Refresh hosts</Text>
-                </Pressable>
-              </View>
+              <HomeRouteScreen />
             )}
           </SafeAreaInsetsContext>
         </View>

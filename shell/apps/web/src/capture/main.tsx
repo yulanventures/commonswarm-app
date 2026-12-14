@@ -31,10 +31,7 @@ import {
   channelMentions,
   removalCommand,
   validateWorkspaceUploadFile,
-  type AccountAgent,
   type ChannelLead,
-  type AgentAddQuestion,
-  type AgentConnectQuestion,
   type DraftOwnershipCoordinator,
   HouseholdRefusedError,
   type ListsAccessQuestion,
@@ -47,8 +44,6 @@ import {
   type WorkspaceFileUploadResult,
 } from "../../../../packages/runtime/src/index.ts";
 import { CloudTransportError } from "../../../../packages/cloud-transport/src/cloud-adapter.ts";
-import { addableAccountAgents, isLiveInWorkspace } from "../../../../../src/protocol/account-agents.ts";
-import { joinAttemptMatch } from "../../../../../src/protocol/agent-join-match.ts";
 import { captureNewAgent } from "./new-agent.tsx";
 import { captureInvitations } from "./invitations.ts";
 import { SERVER_NAME_RULE, SERVER_NAME_TAKEN, nameWithinServerRule } from "./rename-script.ts";
@@ -154,20 +149,9 @@ declare global {
     __captureRenameRequests?: Array<{ readonly principalId: string; readonly name: string; readonly answer: string }>;
     /** How many times the app read the people and agents again. */
     __capturePeopleReads?: number;
-    /** Every add the app sent: the agent, the request id and what the scripted server answered. */
-    __captureAdds?: Array<{ readonly principalId: string; readonly commandId: string; readonly answer: string }>;
     /** Every Lists & docs confirmation sent, with its request id and how it was answered, and the read-backs. */
     __captureAccessSends?: Array<{ readonly commandId: string; readonly role: string; readonly answer: string }>;
     __captureAccessReads?: number;
-    /** How many watches for a join have begun, and how many times one has read the agents. */
-    __captureConnectBegins?: number;
-    __captureConnectReads?: number;
-    /** An agent joins on the server (by default the viewer's own, through an app). */
-    __captureJoin?: (name: string, as?: { readonly owner?: string; readonly transport?: "local" | "hosted_mcp" }) => void;
-    /** How many times the app read the account directory. */
-    __captureAddLists?: number;
-    /** Each time the app asked whether an agent is now a live member here: which agent. */
-    __captureAddMemberships?: string[];
     /** Capture only: open another section without a click. */
     __captureGoTo?: (section: WorkspaceControllerState["section"]) => void;
     /** Capture only: the other signed-in account becomes the active one, in the same workspace. */
@@ -220,12 +204,6 @@ declare global {
  *   a name another agent uses (ignoring case) is refused, the same name changes nothing. With
  *   `?rename=lost` the rename happens and its answer is lost, once.
  * - `retryFailedReads` lets a live status that did not load, load.
- * - `beginAgentAdd` is bound the same way. Its list is the shared filter over a seeded account
- *   directory; its add puts the agent on the roster. `?add=` makes the list fail once
- *   (`listfail`), fail late on the first read only (`late`) or come back empty (`none`), and the add be refused with the edge's bare 403
- *   (`refused`), lose its answer once after adding (`lost`), lose its answer without adding
- *   while the agent stops being offered (`lost-removed`, `lost-missing`), or take two seconds
- *   (`slow`). Its membership check reads the same directory.
  * - `beginAgentRemoval` gives a question bound to the open account and workspace, as the
  *   controller's is. Its scope read answers by the server's rule (`swarm_read.agent_removal_scope`): null
  *   to someone who may not manage the agent; `workspace` for a hosted agent and for a local one
@@ -372,24 +350,6 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
     const hiddenFromRoster = new Set<string>();
     const outcomes: string[] = [];
     window.__captureRemovalOutcomes = outcomes;
-    const addMode = new URLSearchParams(window.location.search).get("add");
-    const adds: NonNullable<Window["__captureAdds"]> = [];
-    window.__captureAdds = adds;
-    let addLists = 0;
-    let directory: AccountAgent[] = SEED_DIRECTORY;
-    const memberships: string[] = [];
-    window.__captureAddMemberships = memberships;
-    // A watch for an agent that joins from its app. `?connect=beginfail`: the first read of
-    // the agents that are here fails. `?connect=readfail`: the first two reads of the watch fail.
-    const connectMode = new URLSearchParams(window.location.search).get("connect");
-    let connectBegins = 0;
-    let connectReads = 0;
-    const arrived: Array<WorkspaceControllerState["roster"][number]> = [];
-    window.__captureJoin = (name, as = {}) => {
-      arrived.push({ principalId: `a-joined-${arrived.length + 1}`, name, ownerUserId: as.owner ?? stateRef.current.activeAccount?.userId ?? "", transport: as.transport ?? "hosted_mcp", model: null });
-    };
-    /** The server's agents for this workspace: the page's list, and those that have joined since it was read. */
-    const serverAgents = () => [...stateRef.current.roster, ...arrived.filter((agent) => !stateRef.current.roster.some((seat) => seat.principalId === agent.principalId))];
     // Lists & docs access. `?access=refused`: the server refuses (Lists & docs here is someone's
     // "Just me"). `lost`: the first answer is lost and it had happened. `lost-not`: the first answer
     // is lost and it had not. `lost-refused`: the first answer is lost (not happened), and the second
@@ -460,43 +420,6 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
         lostRename = null;
         lostRemoval?.();
         lostRemoval = null;
-        // Agents that joined since the list was read are on it now.
-        setState((current) => ({ ...current, roster: [...current.roster, ...arrived.filter((agent) => !current.roster.some((seat) => seat.principalId === agent.principalId))] }));
-      },
-      // As the controller does: bound to the account and workspace open when it is opened; the
-      // person's own live agents are read by the watch itself and remembered; a join is one that
-      // is not among them. Nothing is sent.
-      beginAgentConnect: (): AgentConnectQuestion => {
-        const opened = { login: stateRef.current.activeAccount?.loginId ?? null, user: stateRef.current.activeAccount?.userId ?? "", workspace: stateRef.current.activeWorkspaceId };
-        const isCurrent = () => (stateRef.current.activeAccount?.loginId ?? null) === opened.login && stateRef.current.activeWorkspaceId === opened.workspace;
-        const stillOpenedContext = () => {
-          if (!isCurrent()) throw Object.assign(new Error("The account or the workspace changed since this was opened."), { name: "StaleContextError" });
-        };
-        const mine = () => serverAgents().filter((agent) => agent.ownerUserId === opened.user);
-        let known: ReadonlySet<string> | null = null;
-        return {
-          isCurrent,
-          begin: async () => {
-            stillOpenedContext();
-            known = null;
-            connectBegins += 1;
-            window.__captureConnectBegins = connectBegins;
-            await later(null, 90);
-            stillOpenedContext();
-            if (connectMode === "beginfail" && connectBegins === 1) throw new CloudTransportError(503, "http_503", "Cloud read failed (http_503).");
-            known = new Set(mine().map((agent) => agent.principalId));
-          },
-          joined: async (name: string) => {
-            stillOpenedContext();
-            if (known === null) throw new Error("This watch has not read the agents that were here when it began.");
-            connectReads += 1;
-            window.__captureConnectReads = connectReads;
-            await later(null, 90);
-            stillOpenedContext();
-            if (connectMode === "readfail" && connectReads <= 2) throw new CloudTransportError(503, "http_503", "Cloud read failed (http_503).");
-            return joinAttemptMatch(mine(), { ownerUserId: opened.user, known, name });
-          },
-        };
       },
       // As the controller does: bound to the account and workspace open when it is opened; one
       // request id per role for this opening.
@@ -543,111 +466,6 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
             window.__captureAccessReads = accessReads;
             await later(null, 90);
             return accessOnServer ? "confirmed" : "not_confirmed";
-          },
-        };
-      },
-      beginAgentAdd: (): AgentAddQuestion => {
-        const opened = { login: stateRef.current.activeAccount?.loginId ?? null, workspace: stateRef.current.activeWorkspaceId };
-        const isCurrent = () => (stateRef.current.activeAccount?.loginId ?? null) === opened.login && stateRef.current.activeWorkspaceId === opened.workspace;
-        const stillOpenedContext = () => {
-          if (!isCurrent()) throw Object.assign(new Error("The account or the workspace changed since this was opened."), { name: "StaleContextError" });
-        };
-        const ids = new Map<string, string>();
-        return {
-          isCurrent,
-          list: async () => {
-            stillOpenedContext();
-            addLists += 1;
-            const thisRead = addLists;
-            window.__captureAddLists = addLists;
-            await later(null, 90);
-            if (addMode === "listfail" && addLists === 1) throw new CloudTransportError(503, "http_503", "Cloud read failed (http_503).");
-            // `late`: the first read takes three seconds and then fails; later ones answer at once.
-            if (addMode === "late" && thisRead === 1) {
-              await later(null, 3000);
-              throw new CloudTransportError(503, "http_503", "Cloud read failed (http_503).");
-            }
-            if (addMode === "none") return [];
-            const workspace = stateRef.current.workspaces.find((entry) => entry.workspaceId === opened.workspace);
-            return addableAccountAgents(directory, opened.workspace ?? "", workspace?.orgId ?? "").sort((a, b) => a.name.localeCompare(b.name));
-          },
-          membership: async (principalId: string) => {
-            stillOpenedContext();
-            memberships.push(principalId);
-            await later(null, 90);
-            // `lost-refused-member`: the directory cannot be read the first time it is asked.
-            if (addMode === "lost-refused-member" && memberships.length === 1) throw new CloudTransportError(503, "http_503", "Cloud read failed (http_503).");
-            const row = directory.find((entry) => entry.id === principalId);
-            if (!row) return "unknown";
-            if (isLiveInWorkspace(row, opened.workspace ?? "")) return "member";
-            // As the controller does: "not here" only when a row shows it.
-            return row.revokedAt !== null || row.workspaces.some((place) => place.id === opened.workspace && place.revokedAt !== null) ? "not_member" : "unknown";
-          },
-          add: async (principalId: string) => {
-            stillOpenedContext();
-            const commandId = ids.get(principalId) ?? `00000000-0000-4000-8000-${String((commandIds += 1)).padStart(12, "0")}`;
-            ids.set(principalId, commandId);
-            const sent = (answer: string) => adds.push({ principalId, commandId, answer });
-            await later(null, addMode === "slow" ? 2000 : 90);
-            const agent = directory.find((entry) => entry.id === principalId);
-            // The edge refuses with a bare 403 for every reason it has. Here: a connected app with no live connection.
-            if (!agent || agent.revokedAt !== null || (addMode === "refused" && agent.transport === "hosted_mcp")) {
-              sent("refused");
-              throw new CloudTransportError(403, "forbidden", "Cloud command failed (forbidden).");
-            }
-            const apply = () => {
-              directory = directory.map((entry) => (entry.id === principalId ? { ...entry, workspaces: [...entry.workspaces.filter((w) => w.id !== opened.workspace), { id: opened.workspace ?? "", name: "Northwind", orgId: "org-northwind", orgName: "Northwind", revokedAt: null, archivedAt: null }] } : entry));
-              setState((current) => ({ ...current, roster: [...current.roster.filter((seat) => seat.principalId !== principalId), { principalId, name: agent.name, ownerUserId: "u-maya", transport: agent.transport === "hosted_mcp" ? "hosted_mcp" : "local", model: agent.model }] }));
-            };
-            if (addMode === "lost" && !adds.some((add) => add.answer === "lost")) {
-              apply();
-              sent("lost");
-              throw new TypeError("Failed to fetch");
-            }
-            // `lost-refused-member`: the answer is lost and the add DID happen; the second press is
-            // refused with a 403 (as the server does once something else has changed since).
-            if (addMode === "lost-refused-member") {
-              if (!adds.some((add) => add.answer === "lost")) {
-                apply();
-                sent("lost");
-                throw new TypeError("Failed to fetch");
-              }
-              sent("refused");
-              throw new CloudTransportError(403, "forbidden", "Cloud command failed (forbidden).");
-            }
-            // `lost-taken-out`: the answer is lost; the add DID happen, and someone took the agent
-            // out again before the directory was read. Its place here is marked removed. The second
-            // press is refused, as the server does for a resend once the agent is out again.
-            // `lost-noplace`: the answer is lost, the add did not happen, and the directory row has
-            // no entry for this workspace at all. The second press is refused.
-            if (addMode === "lost-taken-out" || addMode === "lost-noplace") {
-              if (!adds.some((add) => add.answer.startsWith("lost"))) {
-                if (addMode === "lost-taken-out") {
-                  directory = directory.map((entry) => (entry.id === principalId ? { ...entry, workspaces: [...entry.workspaces.filter((w) => w.id !== opened.workspace), { id: opened.workspace ?? "", name: "Northwind", orgId: "org-northwind", orgName: "Northwind", revokedAt: "2026-11-30T17:41:00Z", archivedAt: null }] } : entry));
-                  sent("lost");
-                } else {
-                  sent("lost, not added");
-                }
-                throw new TypeError("Failed to fetch");
-              }
-              sent("refused");
-              throw new CloudTransportError(403, "forbidden", "Cloud command failed (forbidden).");
-            }
-            // `lost-removed`: the answer is lost, the add did NOT happen, and by the next read the
-            // agent has been removed for good, so it is no longer offered either. Once.
-            if (addMode === "lost-removed" && !adds.some((add) => add.answer === "lost, not added")) {
-              directory = directory.map((entry) => (entry.id === principalId ? { ...entry, revokedAt: "2026-11-30T17:42:00Z" } : entry));
-              sent("lost, not added");
-              throw new TypeError("Failed to fetch");
-            }
-            // `lost-missing`: the same, and the directory's next answer does not hold its row at all.
-            if (addMode === "lost-missing" && !adds.some((add) => add.answer === "lost, not added")) {
-              directory = directory.filter((entry) => entry.id !== principalId);
-              sent("lost, not added");
-              throw new TypeError("Failed to fetch");
-            }
-            apply();
-            sent("accepted");
           },
         };
       },
@@ -1233,27 +1051,6 @@ function shell(overrides: Partial<WorkspaceControllerState> = {}): ReactNode {
   const state = { ...SEED_STATE, ...overrides };
   return <LiveShell initial={named ? { ...state, workspaces: state.workspaces.map((workspace) => (workspace.workspaceId === state.activeWorkspaceId ? { ...workspace, name: named } : workspace)) } : state} />;
 }
-
-/**
- * The signed-in person's own agents, wherever they are, as the account directory lists them.
- * Field Ops is another workspace of the same organization; Harbor Labs belongs to another one.
- */
-const here = (revokedAt: string | null = null) => ({ id: "ws-northwind", name: "Northwind", orgId: "org-northwind", orgName: "Northwind", revokedAt, archivedAt: null });
-const fieldOps = { id: "ws-field", name: "Field Ops", orgId: "org-northwind", orgName: "Northwind", revokedAt: null, archivedAt: null };
-const harbor = { id: "ws-harbor", name: "Harbor Labs", orgId: "org-harbor", orgName: "Harbor Labs", revokedAt: null, archivedAt: null };
-const SEED_DIRECTORY: AccountAgent[] = [
-  // Already here: not offered.
-  { id: "a-builder", name: "Builder", model: "claude", transport: "local", revokedAt: null, workspaces: [here()] },
-  { id: "a-ops", name: "Ops", model: null, transport: "local", revokedAt: null, workspaces: [here()] },
-  // In another workspace of this organization: offered.
-  { id: "a-courier", name: "Courier", model: "codex", transport: "local", revokedAt: null, workspaces: [fieldOps] },
-  { id: "a-archivist", name: "Archivist", model: null, transport: "hosted_mcp", revokedAt: null, workspaces: [fieldOps] },
-  // Taken out of this workspace earlier: offered, so a removal can be put back.
-  { id: "a-returner", name: "Returner", model: "claude", transport: "local", revokedAt: null, workspaces: [here("2026-11-20T09:00:00Z")] },
-  // Only in another organization, and removed for good: neither is offered.
-  { id: "a-drifter", name: "Drifter", model: null, transport: "local", revokedAt: null, workspaces: [harbor] },
-  { id: "a-gone", name: "Gone", model: null, transport: "local", revokedAt: "2026-11-01T09:00:00Z", workspaces: [fieldOps] },
-];
 
 /** Local agents of the seeded fleet that were first connected in another workspace. */
 const FIRST_CONNECTED_ELSEWHERE = new Set(["a-scout"]);

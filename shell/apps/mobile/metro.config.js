@@ -81,6 +81,10 @@ const uniwindConfig = withUniwindConfig(config, {
   polyfills: { rem: 14 },
 });
 
+// Expo's supervising worker delegates transform() but supplies its own getCacheKey().
+// Include the overlay in Metro's global key so warm builds pick up manifest-only changes.
+uniwindConfig.cacheVersion = `${uniwindConfig.cacheVersion ?? "1"}-commonswarm-${overlay.cacheKeySalt}`;
+
 uniwindConfig.transformer = {
   ...uniwindConfig.transformer,
   commonswarmInnerTransformerPath: uniwindConfig.transformerPath,

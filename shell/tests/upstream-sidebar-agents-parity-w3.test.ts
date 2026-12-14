@@ -95,11 +95,11 @@ test("stock-sidebar-bridge cloud-first rename handler enforces opening scope and
 test("navAgentLink builds safe browser and Desktop agent URLs", () => {
   assert.equal(
     navAgentLink("c1111111-1111-4111-8111-111111111111", { protocol: "https:", origin: "https://commonswarm.com" }, "/app/"),
-    "https://commonswarm.com/app/company/roster?agent=c1111111-1111-4111-8111-111111111111",
+    "https://commonswarm.com/app/#/company/roster?agent=c1111111-1111-4111-8111-111111111111",
   );
   assert.equal(
     navAgentLink("c1111111-1111-4111-8111-111111111111", { protocol: "app:", origin: "app://commonswarm" }, "/"),
-    "https://commonswarm.com/app/company/roster?agent=c1111111-1111-4111-8111-111111111111",
+    "https://commonswarm.com/app/#/company/roster?agent=c1111111-1111-4111-8111-111111111111",
   );
   assert.equal(navAgentLink(" ", null), null);
 });
@@ -678,8 +678,15 @@ test("W3 mounted upstream sidebar: cloud-first rename, refusal/scope fencing, Co
               /renameAgent:\s*async\s*\([^)]*\)\s*=>\s*\{[\s\S]*?outcome:\s*async\s*\(\)\s*=>\s*["']unknown["'][^,\n]*,?\s*\}\s*\),/;
             const withExtraBindings = source.replace(extraBindingsPattern, () => extraBindingsReplacement);
             assert.notEqual(withExtraBindings, source, "Expected bootstrap.ts extra multi-placement bindings transform to match");
-            const withExtraRoster = withExtraBindings.replace(extraRosterPattern, () => extraRosterReplacement);
-            assert.notEqual(withExtraRoster, withExtraBindings, "Expected bootstrap.ts extra roster transform to match");
+            // This fixture gives Reviewer a real local thread. The base fixture's
+            // hosted MCP account cannot own a native binding.
+            const withReviewer = withExtraBindings.replace(
+              /(principalId:\s*reviewerId[^}]*transport:\s*)["']hosted_mcp["']/,
+              '$1"local"',
+            );
+            assert.notEqual(withReviewer, withExtraBindings, "Expected a hosted Reviewer in the base fixture");
+            const withExtraRoster = withReviewer.replace(extraRosterPattern, () => extraRosterReplacement);
+            assert.notEqual(withExtraRoster, withReviewer, "Expected bootstrap.ts extra roster transform to match");
             const withDirReads = withExtraRoster.replace(dirReadsPattern, () => dirReadsReplacement);
             assert.notEqual(withDirReads, withExtraRoster, "Expected bootstrap.ts directory reads transform to match");
             const next = withDirReads.replace(pattern, () => replacement);
@@ -698,14 +705,12 @@ test("W3 mounted upstream sidebar: cloud-first rename, refusal/scope fencing, Co
           }
           if (id === join(web, "test/company/router.tsx")) {
             const raw = readFileSync(id, "utf8");
-            const patched =
-              `import { ToastProvider } from "~/components/ui/toast";\n` +
-              raw.replace(
-                "<CommandPalette><AppSidebarLayout><Outlet /></AppSidebarLayout></CommandPalette>",
-                "<ToastProvider><CommandPalette><AppSidebarLayout><Outlet /></AppSidebarLayout></CommandPalette></ToastProvider>",
-              );
+            const patched = raw.replace(
+              /<AppSidebarLayout>[\s\S]*?<\/AppSidebarLayout>/,
+              "<ToastProvider>$&</ToastProvider>",
+            );
             assert.notEqual(patched, raw, "Expected router.tsx ToastProvider injection to match");
-            return patched;
+            return 'import { ToastProvider } from "~/components/ui/toast";\n' + patched;
           }
           if (id === join(web, "src/bootstrap.ts")) {
             return `export * from ${JSON.stringify(join(web, "test/company/bootstrap.ts"))};`;
@@ -1037,11 +1042,12 @@ test("W3 mounted upstream sidebar: cloud-first rename, refusal/scope fencing, Co
       register(input: { seatId?: string; threadId?: string }) {
         const spec = seatSpecs.get(`${input.seatId}:${input.threadId}`);
         if (!spec) return Promise.resolve({ ok: false });
-        const reference = `w3-ref-${nextRef++}`;
+        const reference = [...refToEnv].find(([, env]) => env === spec.envId)?.[0] ?? `w3-ref-${nextRef++}`;
         refToEnv.set(reference, spec.envId);
         return Promise.resolve({ ok: true, data: { reference, environmentId: spec.envId } });
       },
-      release(input: { reference: string }) {
+      release(input: { reference: string; foregroundOnly?: boolean }) {
+        if (input.foregroundOnly) return Promise.resolve({ ok: true, data: undefined });
         controls.releasedRefs.push(input.reference);
         const envId = refToEnv.get(input.reference);
         if (envId) shellSubByEnv.delete(envId);
@@ -1205,7 +1211,10 @@ test("W3 mounted upstream sidebar: cloud-first rename, refusal/scope fencing, Co
 
   await page.locator('[data-thread-item$=":thr-mac-mini-builder"]').waitFor({ timeout: 10_000 });
   await page.locator('[data-thread-item$=":thr-mac-mini-ops"]').waitFor({ timeout: 10_000 });
-  await page.locator('[data-thread-item$=":thr-mac-mini-reviewer"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-thread-item$=":thr-mac-mini-reviewer"]').waitFor({ timeout: 10_000 }).catch(async (error) => {
+    t.diagnostic(await page.locator('[data-slot="nav-column"]').innerText());
+    throw error;
+  });
   await page.locator('[data-thread-item$=":thr-mac-mini-scribe-primary"]').waitFor({ timeout: 10_000 });
   await page.locator('[data-thread-item$=":thr-mac-mini-scribe-secondary"]').waitFor({ timeout: 10_000 });
   await page.locator('[data-thread-item$=":thr-mac-mini-auditor"]').waitFor({ timeout: 10_000 });
@@ -1480,6 +1489,8 @@ test("W3 mounted upstream sidebar: cloud-first rename, refusal/scope fencing, Co
     const builderRowForRoster = page.locator('[data-thread-item$=":thr-mac-mini-builder"]');
     const rosterNavMenu = await openThreadContextMenu(builderRowForRoster);
     await rosterNavMenu.getByRole("menuitem", { name: "Agent settings" }).click();
+    await page.locator('[data-linked-agent="c1111111-1111-4111-8111-111111111111"]:focus').waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("agent"), "c1111111-1111-4111-8111-111111111111");
 
     const scoutActionsBtn = page.getByRole("button", { name: "Actions for Scout" });
     await scoutActionsBtn.waitFor({ timeout: 5_000 });

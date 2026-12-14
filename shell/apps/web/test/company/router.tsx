@@ -1,6 +1,8 @@
 import { installStockThemeSync } from "../../src/dark.ts";
 import "../../src/styles/index.css";
 import { installMacOSInset } from "../../src/shell/macos-inset.ts";
+import { useLayoutEffect } from "react";
+import { useOptionalOwnerHostDirectory } from "../../src/company/host-directory-context.tsx";
 import { createRoot } from "react-dom/client";
 import { createBrowserHistory, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
 import { CommandId, EnvironmentId, ThreadId } from "@stock/contracts";
@@ -9,13 +11,24 @@ import * as Effect from "effect/Effect";
 import { prepareCompanyLocation } from "../../src/company/callback.ts";
 import { routeTree } from "~/routeTree.gen";
 import { AppSidebarLayout } from "~/components/AppSidebarLayout";
-import { CommandPalette } from "~/components/CommandPalette";
 import { dispatchCommandPalette } from "~/commandPaletteStore";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { usePromptStashStore } from "~/promptStashStore";
 import { useSearchQueryHistoryStore } from "~/searchQueryHistoryStore";
 import { usePullRequestReviewStore } from "~/components/pullRequest/pullRequestReviewStore";
 import { browserThreadTriageOutboxStore } from "~/connection/threadTriageOutboxStore";
+
+// Exercise the same explicit refresh used by host settings without changing routes.
+function FixtureOutlet() {
+  const directory = useOptionalOwnerHostDirectory();
+  useLayoutEffect(() => {
+    Object.assign(window, {
+      refreshFixtureDirectory: directory?.refresh,
+      fixtureDirectoryReady: directory?.snapshot.directoryLoaded === true,
+    });
+  }, [directory]);
+  return <Outlet />;
+}
 
 // Supply the authenticated engine gate and mount the real desktop workspace lifecycle.
 installStockThemeSync();
@@ -24,7 +37,7 @@ prepareCompanyLocation();
 routeTree.update({
   beforeLoad: () => ({ authGateState: { status: "authenticated" } }),
   component: () => (
-    <CommandPalette><AppSidebarLayout><Outlet /></AppSidebarLayout></CommandPalette>
+    <AppSidebarLayout><FixtureOutlet /></AppSidebarLayout>
   ),
 });
 const router = createRouter({ routeTree, history: createBrowserHistory() });

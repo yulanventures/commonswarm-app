@@ -1233,6 +1233,42 @@ test("Slice 5 thread handoff enforces exact pin generation, target project selec
   assert.deepEqual(released.sort(), [TEST_DEV_CURRENT_UUID, TEST_DEV_STUDIO_UUID].sort());
 });
 
+test("Expo embeds use the overlay version even when the worker replaces getCacheKey", async () => {
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      'import config from "./metro.config.js"; console.log(config.cacheVersion)',
+    ],
+    { cwd: join(SHELL_ROOT, "apps/mobile"), env: { ...process.env, EXPO_NO_TELEMETRY: "1" } },
+  );
+  const { cacheKeySalt } = createMobileOverlay(SHELL_ROOT);
+  assert.ok(stdout.trim().endsWith("-commonswarm-" + cacheKeySalt));
+});
+
+test("the production cloud provider installs T3's original outbox for the stock directory", () => {
+  const overlay = createMobileOverlay(SHELL_ROOT);
+  const provider = join(SHELL_ROOT, "apps/mobile/src/upstream-shims/features/cloud/CloudAuthProvider.tsx");
+  const source = readFileSync(provider, "utf8");
+  const specifier = source.match(/import \{ installThreadOutboxDelivery \} from "([^"]+)"/)?.[1];
+  assert.ok(specifier);
+  const resolved = overlay.resolveMobileModule(specifier, provider, "ios");
+  assert.equal(
+    resolved?.filePath,
+    realpathSync(join(SHELL_ROOT, "apps/mobile/upstream/src/state/threadOutboxDelivery.ts")),
+  );
+  assert.match(source, /startMobileStockDirectory\(\{[^}]*\binstallThreadOutboxDelivery,/);
+});
+
+test("mobile T3 connections use the registered bearer header instead of a second ticket POST", () => {
+  const overlay = createMobileOverlay(SHELL_ROOT);
+  const runtime = join(SHELL_ROOT, "apps/mobile/upstream/src/connection/runtime.ts");
+  const result = overlay.transformMobileSource(readFileSync(runtime, "utf8"), runtime);
+  assert.match(result.code, /Connection\.layerWithOptions\(\{\s*directWebSocketHeaders: true,/);
+  assert.equal(result.code.match(/directWebSocketHeaders:/g)?.length, 1);
+});
+
 test("Slice 1A mobile stock denylist mirror, Metro overlay resolver, brand rewrites, and fail-closed security guards", () => {
   const manifest = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8")) as {
     roots: Array<{ upstream: string; local: string; shims?: string; mode?: string }>;
@@ -1850,6 +1886,8 @@ import * as Option from "effect/Option";
 import * as Socket from "effect/socket/Socket";
 import * as IosWebSocket from ${JSON.stringify(iosWsShimPath)};
 import * as Runtime from ${JSON.stringify(runtimeShimPath)};
+import * as Context from "effect/Context";
+import { SecureRandom } from "effect/crypto/SecureRandom";
 import { spyCalls } from ${JSON.stringify(spyPersistencePath)};
 
 async function main() {
@@ -1874,6 +1912,14 @@ async function main() {
       const queryStore = yield* EnvironmentQueryStore;
       const wsCtor = yield* Socket.WebSocketConstructor;
       const httpClient = yield* HttpClient.HttpClient;
+      // The T3 catalog requests these services during startup, even with no saved environments.
+      // Missing services must fail this test; using the managed relay must remain impossible.
+      const signer = yield* Context.Service("commonswarm/disabled-signer");
+      const relay = yield* Context.Service("commonswarm/disabled-relay");
+      assert.ok(Exit.isFailure(yield* Effect.exit(signer.thumbprint)));
+      assert.ok(Exit.isFailure(yield* Effect.exit(relay.connectEnvironment({} as never))));
+      const random = yield* SecureRandom;
+      assert.equal((yield* random.randomBytes(8)).length, 8);
 
       yield* envCache.saveShell(envId, {} as never);
       yield* envCache.saveThread(envId, {} as never);

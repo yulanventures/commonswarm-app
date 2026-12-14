@@ -27,8 +27,6 @@ export interface ShellActions {
   readonly leaveChannel?: (channelId: string) => Promise<void>;
   readonly archiveChannel?: (channelId: string) => Promise<void>;
   readonly renameAgent?: (principalId: string, name: string) => Promise<void>;
-  /** Open the agent's direct messages, even when its row opens a host thread. */
-  readonly openAgentDirectMessage?: (principalId: string) => void;
   /** Open the removal question for an agent. `opener` gets focus back when it closes. */
   readonly removeAgent?: (
     principalId: string,

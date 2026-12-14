@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import { layerWebCrypto } from "effect/crypto/SecureRandom";
+import { disabledRelayLayer } from "@stock/client-runtime/relay";
 import { layerRemoteHttpClient } from "@stock/client-runtime/rpc";
 
 import * as EnvironmentCacheStore from "../connection/environment-cache-store";
@@ -27,6 +29,10 @@ export function makeRuntimeLayer<ROut, E>(
   // merging persistenceLayer so unprovenanced cache persistence stays disabled even if
   // persistenceLayer provides a SQLite or recording implementation.
   return Layer.mergeAll(
+    // T3 resolves its managed relay services at startup even for bearer-only registrations.
+    // Supply the same disabled services as Desktop. Only stockFetch and stockSocket carry data.
+    disabledRelayLayer,
+    layerWebCrypto,
     Layer.merge(NativeWebSocket.layer, layerHttpClient).pipe(
       Layer.provideMerge(persistenceLayer),
     ),

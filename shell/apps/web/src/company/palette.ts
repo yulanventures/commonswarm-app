@@ -8,7 +8,7 @@ const labels: Record<PaletteGroupKind, string> = {
   conversations: "Direct messages",
   workspaces: "Workspaces",
   sections: "Company",
-  agents: "Agents",
+  people: "People",
   files: "Files",
   todos: "To-dos",
 };
@@ -40,20 +40,21 @@ export function useCompanyPaletteGroups(
       current.activeAccount?.loginId === state.activeAccount?.loginId &&
       current.activeWorkspaceId === state.activeWorkspaceId;
   };
-  const groups = new Map<string, CompanyPaletteEntry[]>();
-  const add = (group: string, item: CompanyPaletteEntry) => {
+  const groups = new Map<PaletteGroupKind, CompanyPaletteEntry[]>();
+  const add = (group: PaletteGroupKind, item: CompanyPaletteEntry) => {
     const rows = groups.get(group);
     if (rows) rows.push(item);
     else groups.set(group, [item]);
   };
 
-  for (const item of buildPaletteItems(state)) {
+  const items = buildPaletteItems({ ...state, viewerUserId: state.activeAccount.userId });
+  for (const item of items) {
     if (item.target.type === "section" && item.target.section === "invitations") continue;
     const target = item.target;
     const icon = target.type === "channel" ? (item.isPrivate ? "Lock" : "Hash")
       : target.type === "conversation" ? "MessageSquare"
+      : target.type === "person" ? "User"
       : target.type === "workspace" ? "Users"
-      : target.type === "agent" ? "Bot"
       : target.type === "file" ? "File"
       : target.type === "todo" ? "CheckSquare"
       : target.section === "brain" ? "BookOpen"
@@ -75,12 +76,13 @@ export function useCompanyPaletteGroups(
               : { kind: "conversation", conversationId: target.conversationId });
             break;
           }
+          case "person": {
+            const opened = await controller.openUserDirectMessage(target.userId);
+            if (opened && isCurrent()) await navigate("/company/dms");
+            break;
+          }
           case "workspace":
             if (target.workspaceId !== state.activeWorkspaceId) await controller.selectWorkspace(target.workspaceId);
-            break;
-          case "agent":
-            await navigate("/company/dms");
-            if (isCurrent()) await controller.openAgentDirectMessage(target.principalId);
             break;
           case "file":
             await navigate("/company/files");
@@ -95,25 +97,10 @@ export function useCompanyPaletteGroups(
       },
     });
   }
-  for (const member of state.members) {
-    if (member.revokedAt !== null || member.userId === state.activeAccount.userId) continue;
-    add("people", {
-      value: `company:person:${member.userId}`,
-      title: member.displayName,
-      searchTerms: ["person", "member", "dm"],
-      icon: "User",
-      run: async () => {
-        if (!isCurrent()) return;
-        await navigate("/company/dms");
-        if (isCurrent()) await controller.openUserDirectMessage(member.userId);
-      },
-    });
-  }
-
   const defaultGroups = new Set(["channels", "conversations", "workspaces", "sections"]);
   return Array.from(groups, ([kind, items]) => ({
     value: `company:${kind}${defaultGroups.has(kind) ? "" : ":search"}`,
-    label: kind === "people" ? "People" : labels[kind as PaletteGroupKind],
+    label: labels[kind],
     items,
   }));
 }

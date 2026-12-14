@@ -56,8 +56,12 @@ export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
           ? ({ agent }) => shellActions.archiveRemovedAgentThread?.(agent.principalId)
           : undefined
       }
-      onAddAgent={shellActions?.openNewAgent}
-      onOpenAgent={shellActions?.openDirectAgent}
+      {...(shellActions?.openNewAgent ? { onAddAgent: shellActions.openNewAgent } : {})}
+      {...(shellActions ? {
+        agentStatusFor: shellActions.agentStatusFor,
+        agentStatusActionFor: shellActions.openThreadFor,
+        channelOnly: shellActions.channelOnly,
+      } : {})}
       {...actions}
     />
   );

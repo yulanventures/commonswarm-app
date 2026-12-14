@@ -29,6 +29,7 @@ import {
   LastViewStore,
   ShellAccountManager,
   ShellConnectionManager,
+  StaleContextError,
   WorkspaceController,
   accountInvitationApi,
   createInvitationReviewHost,
@@ -55,7 +56,7 @@ import {
   type CloudControlKeyRevoker,
   type PendingControlKeyRevocation,
 } from "./agent-dm/fenced-control-key-store.ts";
-import type { StockPairingController } from "./company/stock-pairing.ts";
+import type { StockPairingConnectionPort, StockPairingController } from "./company/stock-pairing.ts";
 import type { StockRelayPairing } from "./upstream-shims/lib/stock-remote.ts";
 import { clearStockUiLocalStorage } from "./upstream-shims/lib/stock-settings-storage.ts";
 import {
@@ -448,12 +449,11 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     accounts,
   });
 
-  // Persist last-used workspace & last-viewed UI strictly per-account under
-  // `commonswarm:shell:v1:view:<originHash>:<loginId>`, sharing the exact lock boundary and
-  // sign-out erasure guarantees of `ComposerDraftStore`.
+  // Desktop's main-owned account adapter also implements the ownership lock
+  // and sign-out erasure hooks. Only remember a workspace ID for that login.
   const lastView = new LastViewStore({
     originHash: accounts.originHash,
-    storage: accounts.sharedPersistenceAvailable ? createBrowserDraftStorage() : null,
+    storage: desktopAccounts || accounts.sharedPersistenceAvailable ? createBrowserDraftStorage() : null,
     accounts,
   });
 
@@ -607,11 +607,39 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     connection,
     ...(swrStorage ? { storage: swrStorage } : {}),
   });
+  // A command invalidates reads already in flight. Let the sidebar discover hosts and reuse
+  // existing keys immediately, but never interrupt workspace startup to register a new key.
+  let initialReads: Promise<void> = Promise.resolve();
+  const pairingConnection: StockPairingConnectionPort = {
+    read: connection.read.bind(connection),
+    async command(pinned, request, signal) {
+      if (request.command.kind === "register_owner_control_key" && request.command.account_trust === true) {
+        if (signal?.aborted) throw new StaleContextError();
+        const ready = initialReads.then(() => controller.waitForDirectoryReads(pinned, signal));
+        if (signal) {
+          // Leaving the directory must release the login lock even when an
+          // unrelated file or roster read on the old screen is still pending.
+          let stop!: () => void;
+          const cancelled = new Promise<void>((resolve) => { stop = resolve; });
+          signal.addEventListener("abort", stop, { once: true });
+          try { await Promise.race([ready, cancelled]); }
+          finally { signal.removeEventListener("abort", stop); }
+        } else {
+          await ready;
+        }
+        if (signal?.aborted || !pinned.isCurrent(pinned.workspaceId) || controller.getState().authRecoveryRequired ||
+            connection.getStatus() === "auth_expired") {
+          throw new StaleContextError();
+        }
+      }
+      return connection.command(pinned, request, signal);
+    },
+  };
   let stockPairingPromise: Promise<StockPairingController> | null = null;
   const loadStockPairing = (): Promise<StockPairingController> => {
     stockPairingPromise ??= import("./company/stock-pairing.ts")
       .then(({ createStockPairing }) =>
-        createStockPairing(config, controlKeyStore, connection, {
+        createStockPairing(config, controlKeyStore, pairingConnection, {
           locks: keyLocks,
           clientKind: desktopAccounts ? "desktop" : "web",
           awaitScopeErasure: (userId) => controlKeyLifecycle.awaitScopeErasureIfPending(userId),
@@ -665,13 +693,46 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
           }),
   });
 
+  let lastSaved: { loginId: string; workspaceId: string } | null = null;
+  controller.subscribe(() => {
+    const state = controller.getState();
+    const loginId = state.activeAccount?.loginId;
+    const workspaceId = state.activeWorkspaceId;
+    if (!loginId || !workspaceId || state.authRecoveryRequired) {
+      lastSaved = null;
+      return;
+    }
+    if (lastSaved?.loginId === loginId && lastSaved.workspaceId === workspaceId) return;
+    if (!state.listsLoaded || !state.workspaces.some((ws) => ws.workspaceId === workspaceId && !ws.archivedAt)) return;
+    lastSaved = { loginId, workspaceId };
+    lastView.rememberWorkspace(loginId, workspaceId);
+  });
+  const startWorkspace = () => {
+    const pinned = accounts.pinContext();
+    if (!pinned) return;
+    initialReads = controller.bootstrapInitialWorkspace({
+      preferredWorkspaceId: pinned.workspaceId,
+      workspaceHint: lastView.getAccountView(pinned.loginId)?.lastWorkspaceId ?? null,
+    });
+    // With a workspace, directory sync enrolls even on the first computer. Onboarding has
+    // no directory. Use the same account-scoped proof while the primary sign-in is fresh.
+    void initialReads.then(async () => {
+      const state = controller.getState();
+      if (options.stockRelayPairing || !pinned.isCurrent(null) || state.authRecoveryRequired ||
+          state.loading || state.error || state.workspaces.length !== 0) return;
+      await stockPairing.ensureKey(pinned);
+    }).catch(() => {
+      // Workspace startup owns its errors. A later directory sync retries transient failures.
+    });
+  };
+
   if (desktopAccounts) {
     let lastDesktopLoginId = accounts.getActiveAccount()?.loginId ?? null;
     accounts.onChange(() => {
       const nextLoginId = accounts.getActiveAccount()?.loginId ?? null;
       if (nextLoginId && nextLoginId !== lastDesktopLoginId) {
         lastDesktopLoginId = nextLoginId;
-        void controller.loadAccountOverview();
+        startWorkspace();
       } else {
         lastDesktopLoginId = nextLoginId;
       }
@@ -698,13 +759,7 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     if (localDaemonAdapter && pinned) {
       await localDaemonAdapter.connect(pinned).catch(() => {});
     }
-    const workspace = pinned?.workspaceId;
-    if (workspace && pinned?.isCurrent(workspace)) {
-      // Single-RTT cold bootstrap or instant returning-user SWR restore + background revalidation.
-      void controller.bootstrapInitialWorkspace({ preferredWorkspaceId: workspace });
-    } else {
-      void controller.bootstrapInitialWorkspace();
-    }
+    startWorkspace();
   }
 
   return {

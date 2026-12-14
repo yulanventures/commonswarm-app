@@ -17,6 +17,7 @@ import { KitProvider, TooltipProvider } from "../kit/index.ts";
 import { useWorkspaceSession } from "./session.ts";
 import { useCompanyPaletteGroups as usePaletteGroups } from "./palette.ts";
 import { useCompanyPaletteRegistration } from "./palette-source.ts";
+import { ownerThreadCandidates } from "../shell/agent-threads.ts";
 import { AuthScreen, StageNotice, SystemNotice } from "../shell/AuthScreen.tsx";
 import { StageFeedSkeleton, WorkspaceSkeletonFrame } from "../shell/WorkspaceSkeleton.tsx";
 import { CompanyWorkspace, useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
@@ -117,7 +118,7 @@ export function useCompanyAuthError(): (message: string | null) => void {
   return useContext(CompanyAuthErrorContext);
 }
 
-export { useCompanyContextScopeKey, useCompanyWorkspace };
+export { CompanyWorkspace, useCompanyContextScopeKey, useCompanyWorkspace };
 export {
   buildOwnerHostDirectory,
   disambiguateHostDeviceLabels,
@@ -189,11 +190,11 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
   const { state, signInProps, setAuthError } = useWorkspaceSession(runtime);
   useCompanyPaletteRegistration(state?.activeAccount && !state.authRecoveryRequired ? runtime.controller : null);
   const key = workspaceViewContextKey(state?.activeAccount?.loginId, state?.activeWorkspaceId);
+  const activeLoginId = state?.activeAccount?.loginId;
   const computeStockScopeKey = useCallback((): string => {
-    if (!state?.activeAccount || state.authRecoveryRequired || !state.activeWorkspaceId || !state.listsLoaded) {
+    if (!activeLoginId || !state || state.authRecoveryRequired || !state.activeWorkspaceId || !state.listsLoaded) {
       return "";
     }
-    const activeLoginId = state.activeAccount.loginId;
     const activeWsId = state.activeWorkspaceId;
     const pinned = runtime.accounts.pinContext?.();
     if (pinned) {
@@ -202,7 +203,7 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
     }
     const vg = typeof runtime.accounts.getViewGeneration === "function" ? runtime.accounts.getViewGeneration() : 0;
     return formatOwnerDirectoryScopeKey(activeLoginId, activeWsId, vg);
-  }, [runtime, state?.activeAccount, state?.authRecoveryRequired, state?.activeWorkspaceId, state?.listsLoaded]);
+  }, [runtime, activeLoginId, state?.authRecoveryRequired, state?.activeWorkspaceId, state?.listsLoaded]);
   setStockContextScopeKey(computeStockScopeKey());
   useEffect(() => {
     setStockContextScopeKey(computeStockScopeKey());
@@ -214,11 +215,10 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
       }
       setStockContextScopeKey(formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration));
     });
-    return () => {
-      unsub?.();
-      setStockContextScopeKey("");
-    };
+    return () => unsub?.();
   }, [runtime, computeStockScopeKey]);
+  // Reattaching an account observer must never tear down the entire seat pool.
+  useEffect(() => () => setStockContextScopeKey(""), [runtime]);
   const initialSelection = useRef<string | null>(null);
   const loginId = state?.activeAccount?.loginId;
   const workspaceId = state?.activeWorkspaceId ?? state?.workspaces[0]?.workspaceId;
@@ -306,6 +306,7 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
 }
 
 export type LocalSeatThread = {
+  readonly deviceId?: string;
   readonly seatId: string;
   readonly threadId: string;
   readonly label: string;
@@ -332,10 +333,17 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
   } | null>(null);
   // Stopping the subscription also releases its live relays. Wake it in place for a
   // same-scope refresh, and tag each read with the version it actually started for.
+  // Refresh membership in place. A rename, message or route change leaves all
+  // subscriptions intact. Revoked and unbound agents must not request tickets.
+  const ownerKey = useMemo(() => JSON.stringify([...ownerThreadCandidates(
+    state.roster, state.activeAccount?.userId ?? null,
+  )].sort()), [state.roster, state.activeAccount?.userId]);
+  const requestedOwners = useRef(ownerKey);
   const requestedVersion = useRef(refreshVersion);
   const wake = useRef<(() => void) | null>(null);
   useEffect(() => {
     requestedVersion.current = refreshVersion;
+    requestedOwners.current = ownerKey;
     if (!scopeKey) {
       setDirectory(null);
       return;
@@ -434,7 +442,15 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
         let keyStatusKind: OwnerControlKeyStatusKind = null;
         if (useAutoPairing && stockPairing) {
           const hasRemoteDevices = result.directory.devices.some((host) => host.deviceId !== localId);
-          if (hasRemoteDevices || autoCoordinatorPromise !== null) {
+          if (!hasRemoteDevices) {
+            // Enroll during the fresh sign-in window, even if the second computer
+            // has not been installed yet. Local navigation needn't wait for it.
+            void getAutoCoordinator()?.then((coordinator) => {
+              if (!disposed && !signal.aborted && pinned.isCurrent(workspaceId)) {
+                return coordinator.sync([], pinned, { localDeviceId: localId ?? null, signal });
+              }
+            }).catch(() => {});
+          } else {
             const autoCoordinator = await getAutoCoordinator();
             if (autoCoordinator) {
               const synced = await autoCoordinator.sync(result.directory.devices, pinned, {
@@ -472,12 +488,18 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
           clear();
           return [];
         }
+        const current = runtime.controller.getState();
+        if (current.activeWorkspaceId !== workspaceId || current.activeAccount?.loginId !== pinned.loginId) {
+          clear();
+          return [];
+        }
+        const owners = ownerThreadCandidates(current.roster, pinned.userId);
         const built = buildOwnerHostDirectory({
           scopeKey,
           ownerUserId: pinned.userId,
           workspaceId,
           devices: result.directory.devices,
-          bindings: result.directory.bindings,
+          bindings: result.directory.bindings.filter((binding) => owners.has(binding.principalId.toLowerCase())),
           localDeviceId: localId,
           localDeviceRunning: localRunning,
           pairedConfigsByDeviceId,
@@ -541,10 +563,11 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
     };
   }, [runtime, loginId, workspaceId, scopeKey]);
   useEffect(() => {
-    if (requestedVersion.current === refreshVersion) return;
+    if (requestedVersion.current === refreshVersion && requestedOwners.current === ownerKey) return;
     requestedVersion.current = refreshVersion;
+    requestedOwners.current = ownerKey;
     wake.current?.();
-  }, [refreshVersion]);
+  }, [refreshVersion, ownerKey]);
   const sameScope = directory?.scopeKey === scopeKey;
   return {
     pending: Boolean(scopeKey && (!sameScope || directory.refreshVersion !== refreshVersion)),
@@ -601,12 +624,13 @@ export function useLocalSeatThreads(refreshVersion = 0): {
           bindings: Array.isArray(cloud.bindings)
             ? cloud.bindings.flatMap((raw) => {
                 const binding = parseAgentThreadBindingRow(raw);
-                return binding?.engineThreadId &&
+                return binding?.engineThreadId && !binding.revokedAt && binding.ownerUserId === pinned.userId &&
                   binding.deviceId === device.deviceId &&
                   binding.deviceGeneration === device.deviceGeneration &&
                   binding.primaryWorkspaceId === workspaceId
                   ? [
                       {
+                        deviceId: binding.deviceId,
                         seatId: binding.principalId,
                         threadId: binding.engineThreadId,
                         ...(binding.channelWakeOnly === true ? { channelWakeOnly: true } : {}),
@@ -630,19 +654,23 @@ export function useLocalSeatThreads(refreshVersion = 0): {
   const bindings = scopeKey && loaded ? scopedBindings.bindings : [];
   const seats = useMemo(() => {
     if (bindings.length === 0 || state.roster.length === 0) return [];
-    const rosterById = new Map(state.roster.map((row) => [row.principalId, row.name]));
+    const owners = ownerThreadCandidates(state.roster, state.activeAccount?.userId ?? null);
+    const rosterById = new Map(state.roster.map((row) => [row.principalId.toLowerCase(), row.name]));
     return bindings.flatMap((binding) => {
-      const label = rosterById.get(binding.seatId);
+      const key = binding.seatId.toLowerCase();
+      const label = owners.has(key) && rosterById.get(key);
       return label ? [{ ...binding, label }] : [];
     });
-  }, [bindings, state.roster]);
+  }, [bindings, state.roster, state.activeAccount?.userId]);
   return { seats, loaded };
 }
 
 export function CompanyPage({
   surface,
   navigate,
+  linkedAgentId = null,
 }: {
+  readonly linkedAgentId?: string | null;
   readonly surface: CompanySurface;
   readonly navigate: (surface: CompanySurface) => void;
 }): ReactElement {
@@ -676,6 +704,7 @@ export function CompanyPage({
       return (
         <Suspense fallback={<StageFeedSkeleton />}>
           <LazyCompanyRoster
+            linkedAgentId={linkedAgentId}
             overview={
               state.failedReads.includes("overview") || state.overview?.workspaceId !== state.activeWorkspaceId
                 ? null
@@ -718,7 +747,7 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
         .map((channel) => ({ id: channel.channelId, label: channel.name }));
   const feed = state.activeFeed;
   const selected =
-    direct && feed?.kind === "conversation"
+    direct && feed?.kind === "conversation" && choices.some((choice) => choice.id === feed.conversationId)
       ? feed.conversationId
       : !direct && feed?.kind === "channel"
         ? feed.channelId
@@ -733,6 +762,7 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
     [controller, direct],
   );
   const first = choices[0]?.id;
+  const unavailableDirect = direct && feed?.kind === "conversation" && !selected;
   const activeFeedIsNull = state.activeFeed === null;
   useEffect(() => {
     const liveFeed = controller.getState().activeFeed;
@@ -807,6 +837,8 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
         return controller.openBrainTopic(target);
       }}
     />
+  ) : unavailableDirect && !state.loading ? (
+    <StageNotice title="Conversation unavailable" />
   ) : state.loading || (first && !selected) ? (
     <StageFeedSkeleton />
   ) : (

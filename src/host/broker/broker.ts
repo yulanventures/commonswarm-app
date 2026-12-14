@@ -3515,6 +3515,7 @@ export class HostBroker {
       workspace_root: local.workspace_root ?? undefined,
       provider: local.provider,
       allowed_providers: [...this.policy.allowed_providers],
+      ...(local.channel_wake_only ? { channel_wake_only: true as const } : {}),
       can_write: canWrite,
       allow_terminal: access === "local-owner" ? canWrite : (canWrite && this.policy.allow_remote_terminal === true),
       allow_accept_always: !untrustedActive && this.allowAcceptAlways(local, targetThreadId),

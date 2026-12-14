@@ -12,7 +12,15 @@
  *   `releaseRemoteStock()`, clears registrations, and drops any late callbacks.
  */
 import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
-import type { PinnedAccountContext } from "../../../../packages/contracts/src/index.ts";
+import type {
+  PinnedAccountContext,
+  WorkspaceSummary,
+} from "../../../../packages/contracts/src/index.ts";
+import {
+  accountAgentFromRow,
+  resolveInitialWorkspaceId,
+  ShellAuthError,
+} from "../../../../packages/runtime/src/index.ts";
 import {
   createStockAutoPairingCoordinator,
   createStockPairing,
@@ -21,16 +29,18 @@ import {
   requestStockDirectoryRefresh as defaultRequestStockDirectoryRefresh,
   subscribeStockDirectory as defaultSubscribeStockDirectory,
   type EnsureOwnerKeyResult,
+  type OwnerHostDirectory,
   type PqCryptoProvider,
   type RelayE2eeV2ClientConfig,
   type RelayWebSocketFactory,
   type StockHostTarget,
+  type StockPairingConnectionPort,
   type StockRelayPairingKind,
   type StockRemoteRegistry,
 } from "../../../../packages/session-client/src/index.ts";
 import type { MobileHost } from "../mobile-host.ts";
 import { createMobileStockHybridKeyAdapter } from "../secure-control-key-store.ts";
-import { mobileStockScopeKey } from "./mobile-surfaces-model.ts";
+import { mobileStockScopeKey, selectOwnedRosterAgents } from "./mobile-surfaces-model.ts";
 
 export interface MobileHostDirectoryDeviceSummary {
   readonly deviceId: string;
@@ -75,6 +85,7 @@ export interface StartMobileStockDirectoryOptions {
   readonly host: MobileHost;
   readonly pqProvider: PqCryptoProvider;
   readonly webSocketFactory: RelayWebSocketFactory;
+  readonly installThreadOutboxDelivery: () => () => void;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly relayUrl?: string;
   readonly allowInsecureLoopbackForTests?: boolean;
@@ -99,6 +110,60 @@ function contextScopeKey(pinned: PinnedAccountContext | null): string | null {
   return mobileStockScopeKey(pinned);
 }
 
+// A launch hint only. Never register a relay from these account-level reads.
+export function mobileThreadWorkspace(
+  workspaces: readonly WorkspaceSummary[],
+  userId: string,
+  directory: Pick<OwnerHostDirectory, "devices" | "bindings">,
+  agents: readonly unknown[],
+): string | null {
+  const owner = userId.toLowerCase();
+  const computers = new Map(
+    directory.devices
+      .filter(
+        (device) =>
+          !device.revokedAt &&
+          device.ownerUserId.toLowerCase() === owner &&
+          device.accountIdentity?.pairingMode === "account_auto" &&
+          device.accountIdentity.identityPubEd25519 === device.identityPubEd25519 &&
+          device.accountIdentity.deviceGeneration === device.deviceGeneration,
+      )
+      .map((device) => [device.deviceId, device.deviceGeneration] as const),
+  );
+  const memberships = new Map<string, Set<string>>();
+  for (const row of agents) {
+    const agent = accountAgentFromRow(row);
+    if (!agent || agent.revokedAt || agent.transport !== "local") continue;
+    memberships.set(
+      agent.id.toLowerCase(),
+      new Set(
+        agent.workspaces
+          .filter((w) => !w.archivedAt && !w.revokedAt)
+          .map((w) => w.id.toLowerCase()),
+      ),
+    );
+  }
+  const eligible = new Set<string>();
+  for (const binding of directory.bindings) {
+    const workspace = binding.primaryWorkspaceId.toLowerCase();
+    if (
+      !binding.revokedAt &&
+      !binding.channelWakeOnly &&
+      binding.wakeThreadMode !== "new_thread" &&
+      binding.engineThreadId?.trim() &&
+      binding.ownerUserId.toLowerCase() === owner &&
+      computers.get(binding.deviceId) === binding.deviceGeneration &&
+      memberships.get(binding.principalId.toLowerCase())?.has(workspace)
+    ) {
+      eligible.add(workspace);
+    }
+  }
+  const matches = workspaces.filter(
+    (w) => !w.archivedAt && eligible.has(w.workspaceId.toLowerCase()),
+  );
+  return matches.length === 1 ? matches[0]!.workspaceId : null;
+}
+
 export function startMobileStockDirectory(
   options: StartMobileStockDirectoryOptions,
 ): MobileStockDirectoryController {
@@ -109,7 +174,21 @@ export function startMobileStockDirectory(
     options.registry?.requestStockDirectoryRefresh ?? defaultRequestStockDirectoryRefresh;
   const nowMs = options.nowMs ?? (() => Date.now());
 
-  const pairing = createStockPairing(host.config, host.controlKeys, host.connection, {
+  const pairingConnection: StockPairingConnectionPort = {
+    read: host.connection.read.bind(host.connection),
+    async command(pinned, request, signal) {
+      await host.waitForWorkspaceLoad(signal);
+      if (
+        signal?.aborted ||
+        !pinned.isCurrent(pinned.workspaceId) ||
+        host.connection.getStatus() === "auth_expired"
+      ) {
+        throw new ShellAuthError("stale_context", "Workspace changed during enrollment.");
+      }
+      return host.connection.command(pinned, request, signal);
+    },
+  };
+  const pairing = createStockPairing(host.config, host.controlKeys, pairingConnection, {
     clientKind: "mobile",
     cryptoProvider: host.controlKeys.getCryptoProvider(),
     pqProvider,
@@ -129,8 +208,65 @@ export function startMobileStockDirectory(
   let scopeGeneration = 0;
   let activeScopeKey: string | null = null;
   let activeStop: (() => void) | null = null;
+  let stopDelivery: (() => void) | null = null;
   let workspaceEnsureFlight: Promise<void> | null = null;
   let workspaceEnsureFlightKey: string | null = null;
+  let launchHint: AbortController | null = null;
+
+  const readDirectory = (pinned: PinnedAccountContext, signal: AbortSignal) =>
+    fetchOwnerHostDirectoryResult({
+      apiUrl: host.config.apiUrl,
+      anonKey: host.config.anonKey,
+      pinned,
+      signal,
+      cryptoProvider: host.controlKeys.getCryptoProvider(),
+      ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+      getAccessToken: (context, abort) =>
+        host.accounts.getValidAccessToken(context, { signal: abort }),
+      readOwnerDirectoryRpc: (resource, context, abort) =>
+        host.connection.read<Record<string, unknown>>(context, { resource }, abort),
+    });
+
+  const initialWorkspace = async (pinned: PinnedAccountContext) => {
+    const workspaces = host.controller.getState().workspaces.filter((w) => !w.archivedAt);
+    const remembered = host.rememberedWorkspaceId();
+    const fallback = resolveInitialWorkspaceId(workspaces, remembered);
+    if (
+      workspaces.length < 2 ||
+      (remembered && fallback?.toLowerCase() === remembered.toLowerCase())
+    ) {
+      return fallback;
+    }
+
+    // Do not hold up channels if a first-login discovery read is slow or unavailable.
+    const abort = new AbortController();
+    launchHint = abort;
+    const timeout = setTimeout(() => abort.abort(), 1500);
+    try {
+      const hint = Promise.all([
+        readDirectory(pinned, abort.signal),
+        host.connection.read<{ agents?: unknown[] }>(
+          pinned,
+          { resource: "account_agents" },
+          abort.signal,
+        ),
+      ]).then(([result, rows]) =>
+        result.kind === "ok" && Array.isArray(rows.agents)
+          ? mobileThreadWorkspace(workspaces, pinned.userId, result.directory, rows.agents)
+          : null,
+      );
+      const cancelled = new Promise<null>((resolve) => {
+        abort.signal.addEventListener("abort", () => resolve(null), { once: true });
+      });
+      return (await Promise.race([hint, cancelled])) ?? fallback;
+    } catch {
+      return fallback;
+    } finally {
+      clearTimeout(timeout);
+      if (launchHint === abort) launchHint = null;
+      abort.abort();
+    }
+  };
 
   const emitStatus = (status: MobileStockDirectoryStatus) => {
     if (!disposed) {
@@ -138,9 +274,21 @@ export function startMobileStockDirectory(
     }
   };
 
+  const suspendDelivery = () => {
+    const stop = stopDelivery;
+    stopDelivery = null;
+    try {
+      stop?.();
+    } catch {
+      // A worker cleanup failure must never prevent revocation or relay teardown.
+    }
+  };
+
   const tearDownActiveScope = () => {
     scopeGeneration += 1;
+    launchHint?.abort();
     activeScopeKey = null;
+    suspendDelivery();
     if (activeStop) {
       const stopFn = activeStop;
       activeStop = null;
@@ -154,6 +302,7 @@ export function startMobileStockDirectory(
   const ensureWorkspaceSelected = (expectedLoginId: string, expectedGen: number) => {
     const flightKey = `${expectedLoginId}:${expectedGen}`;
     if (workspaceEnsureFlight !== null && workspaceEnsureFlightKey === flightKey) return;
+    launchHint?.abort();
     workspaceEnsureFlightKey = flightKey;
     let run: Promise<void> | null = null;
     run = (async () => {
@@ -162,9 +311,20 @@ export function startMobileStockDirectory(
         if (disposed || suspendedForSignOut || scopeGeneration !== expectedGen) return;
         const auth = host.getAuthStateSnapshot();
         if (auth.activeAccount?.loginId !== expectedLoginId || auth.activeWorkspaceId) return;
-        const firstWorkspace = host.controller.getState().workspaces[0];
-        if (firstWorkspace) {
-          await host.selectWorkspace(firstWorkspace.workspaceId);
+        const pinned = host.accounts.pinContext();
+        if (!pinned || pinned.loginId !== expectedLoginId || !pinned.isCurrent(null)) return;
+        const workspaceId = await initialWorkspace(pinned);
+        if (
+          workspaceId &&
+          !disposed &&
+          !suspendedForSignOut &&
+          scopeGeneration === expectedGen &&
+          pinned.isCurrent(null) &&
+          host.controller
+            .getState()
+            .workspaces.some((w) => w.workspaceId === workspaceId && !w.archivedAt)
+        ) {
+          await host.selectWorkspace(workspaceId, { initial: true });
         }
       } catch {
         // Transient workspace list failure; next auth/wake change will retry.
@@ -174,7 +334,11 @@ export function startMobileStockDirectory(
           workspaceEnsureFlightKey = null;
           if (!disposed && !suspendedForSignOut) {
             const auth = host.getAuthStateSnapshot();
-            if (auth.activeAccount && !auth.activeWorkspaceId && auth.activeAccount.loginId !== expectedLoginId) {
+            if (
+              auth.activeAccount &&
+              !auth.activeWorkspaceId &&
+              auth.activeAccount.loginId !== expectedLoginId
+            ) {
               reconcileScope();
             }
           }
@@ -188,6 +352,7 @@ export function startMobileStockDirectory(
     if (disposed || suspendedForSignOut) return;
     const auth = host.getAuthStateSnapshot();
     if (!auth.activeAccount) {
+      launchHint?.abort();
       if (activeScopeKey !== null || activeStop !== null) {
         tearDownActiveScope();
       } else {
@@ -235,18 +400,7 @@ export function startMobileStockDirectory(
           return [];
         }
 
-        const result = await fetchOwnerHostDirectoryResult({
-          apiUrl: host.config.apiUrl,
-          anonKey: host.config.anonKey,
-          pinned,
-          signal,
-          cryptoProvider: host.controlKeys.getCryptoProvider(),
-          ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
-          getAccessToken: (context, abort) =>
-            host.accounts.getValidAccessToken(context, { signal: abort }),
-          readOwnerDirectoryRpc: (resource, context, abort) =>
-            host.connection.read<Record<string, unknown>>(context, { resource }, abort),
-        });
+        const result = await readDirectory(pinned, signal);
 
         if (
           disposed ||
@@ -261,14 +415,10 @@ export function startMobileStockDirectory(
           if (result.kind === "transient_error") {
             return undefined;
           }
+          suspendDelivery();
           emitStatus({
+            ...EMPTY_MOBILE_STOCK_DIRECTORY_STATUS,
             scopeKey: nextKey,
-            threads: [],
-            keyStatus: null,
-            hostCount: 0,
-            pairedCount: 0,
-            pairingStatesByDeviceId: {},
-            devices: [],
           });
           return [];
         }
@@ -291,25 +441,56 @@ export function startMobileStockDirectory(
             .map((d) => [d.deviceId, d] as const),
         );
 
+        // The binding directory can outlive an agent's membership. The live roster is
+        // authoritative for which principals to contact in this workspace.
+        const state = host.controller.getState();
+        const roster =
+          state.activeWorkspaceId === myWorkspaceId &&
+          state.activeAccount?.loginId === pinned.loginId &&
+          state.activeAccount.userId === pinned.userId
+            ? state.roster
+            : [];
+        const owned = new Set(
+          selectOwnedRosterAgents(roster, pinned.userId)
+            .filter((agent) => agent.transport === "local")
+            .map((agent) => agent.principalId.toLowerCase()),
+        );
+        const activeBindingsByDevice = new Map<string, number>();
+        const wakeOnlyBindingsByDevice = new Map<string, number>();
         const threads: MobileThreadBinding[] = [];
         const targets: StockHostTarget[] = [];
         for (const binding of result.directory.bindings) {
           if (
             binding.revokedAt ||
-            binding.channelWakeOnly === true ||
+            !owned.has(binding.principalId.toLowerCase()) ||
             binding.primaryWorkspaceId !== myWorkspaceId ||
-            binding.ownerUserId.toLowerCase() !== pinned.userId.toLowerCase() ||
-            !binding.engineThreadId
+            binding.ownerUserId.toLowerCase() !== pinned.userId.toLowerCase()
           ) {
             continue;
           }
           const device = devicesById.get(binding.deviceId);
           if (!device || device.deviceGeneration !== binding.deviceGeneration) continue;
-          // Keep the seat visible during pairing, without opening a parallel chat.
+          if (binding.channelWakeOnly) {
+            wakeOnlyBindingsByDevice.set(
+              device.deviceId,
+              (wakeOnlyBindingsByDevice.get(device.deviceId) ?? 0) + 1,
+            );
+            continue;
+          }
+          if (binding.wakeThreadMode === "new_thread" || !binding.engineThreadId?.trim()) continue;
+          activeBindingsByDevice.set(
+            device.deviceId,
+            (activeBindingsByDevice.get(device.deviceId) ?? 0) + 1,
+          );
+          // Keep the native thread visible while its computer connects.
           threads.push({
             principalId: binding.principalId,
             deviceId: device.deviceId,
-            environmentId: remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, device.deviceGeneration),
+            environmentId: remoteStockEnvironmentId(
+              binding.bindingId,
+              binding.bindingEpoch,
+              device.deviceGeneration,
+            ),
             threadId: binding.engineThreadId,
           });
           const config: RelayE2eeV2ClientConfig | undefined = synced.pairedConfigsByDeviceId.get(
@@ -335,31 +516,17 @@ export function startMobileStockDirectory(
           });
         }
 
+        // The native composer queues messages. T3 delivers them only on a connected
+        // environment with operate permission. Run one worker per live workspace.
+        if (targets.length > 0) {
+          stopDelivery ??= options.installThreadOutboxDelivery();
+        } else {
+          suspendDelivery();
+        }
+
         const statesRecord: Record<string, StockRelayPairingKind> = {};
         for (const [deviceId, state] of synced.pairingStatesByDeviceId) {
           statesRecord[deviceId] = state;
-        }
-        const activeBindingsByDevice = new Map<string, number>();
-        const wakeOnlyBindingsByDevice = new Map<string, number>();
-        for (const binding of result.directory.bindings) {
-          if (
-            binding.revokedAt ||
-            binding.primaryWorkspaceId !== myWorkspaceId ||
-            binding.ownerUserId.toLowerCase() !== pinned.userId.toLowerCase()
-          ) {
-            continue;
-          }
-          if (binding.channelWakeOnly === true) {
-            wakeOnlyBindingsByDevice.set(
-              binding.deviceId,
-              (wakeOnlyBindingsByDevice.get(binding.deviceId) ?? 0) + 1,
-            );
-          } else {
-            activeBindingsByDevice.set(
-              binding.deviceId,
-              (activeBindingsByDevice.get(binding.deviceId) ?? 0) + 1,
-            );
-          }
         }
         const deviceSummaries: MobileHostDirectoryDeviceSummary[] = [...devicesById.values()]
           .sort((a, b) => a.label.localeCompare(b.label) || a.deviceId.localeCompare(b.deviceId))
@@ -380,7 +547,7 @@ export function startMobileStockDirectory(
           threads: Object.freeze(threads),
           keyStatus: synced.keyStatus?.kind ?? null,
           hostCount: devicesById.size,
-          pairedCount: targets.length,
+          pairedCount: deviceSummaries.filter((device) => device.pairingState === "ready").length,
           pairingStatesByDeviceId: statesRecord,
           devices: Object.freeze(deviceSummaries),
         });
@@ -399,8 +566,27 @@ export function startMobileStockDirectory(
     reconcileScope();
   });
 
+  // People can arrive after the host directory on a cold start. Reconcile on a
+  // roster change immediately instead of waiting for a poll or a tab switch.
+  let previousRoster = host.controller.getState().roster;
+  const unsubscribeRoster = host.controller.subscribe(() => {
+    const roster = host.controller.getState().roster;
+    if (roster === previousRoster) return;
+    previousRoster = roster;
+    if (disposed || suspendedForSignOut || !activeScopeKey) return;
+    if (contextScopeKey(host.accounts.pinContext()) === activeScopeKey) requestRefresh();
+  });
+
   const unsubscribeConnection = host.connection.onStatusChange((event) => {
-    if (!disposed && !suspendedForSignOut && event.status === "connected" && activeScopeKey !== null) {
+    if (event.status === "disconnected" && event.reason === "workspace_switch") {
+      launchHint?.abort();
+    }
+    if (
+      !disposed &&
+      !suspendedForSignOut &&
+      event.status === "connected" &&
+      activeScopeKey !== null
+    ) {
       requestRefresh();
     }
   });
@@ -428,6 +614,7 @@ export function startMobileStockDirectory(
       disposed = true;
       suspendedForSignOut = false;
       unsubscribeAccounts();
+      unsubscribeRoster();
       unsubscribeConnection();
       tearDownActiveScope();
     },

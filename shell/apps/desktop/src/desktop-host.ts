@@ -2496,6 +2496,7 @@ export class DesktopHost {
       workspaceId, seatId: binding.principal_id, bindingId: binding.binding_id, epoch: binding.binding_epoch,
       engineId: binding.engine_env_id, projectId: binding.engine_project_id, threadId, role: effectiveRole,
       runtimeCeiling: binding.runtime_ceiling,
+      ...(binding.channel_wake_only === true ? { channelWakeOnly: true as const } : {}),
       canWrite: binding.can_write && effectiveRole !== "viewer" && Boolean(installationKey?.keyId),
       allowTerminal: binding.allow_terminal === true && effectiveRole !== "viewer" && Boolean(installationKey?.keyId),
       allowAcceptAlways: binding.allow_accept_always === true,

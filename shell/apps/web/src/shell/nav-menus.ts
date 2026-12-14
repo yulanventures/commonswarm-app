@@ -25,12 +25,10 @@ export interface NavMenuItem<T extends string = NavMenuActionId> {
 
 export type NavMenuActionId =
   | "open"
-  | "open-dm"
   | "copy"
   | "copy-link"
   | "copy-name"
   | "copy-id"
-  | "copy-thread-id"
   | "copy-email"
   | "star"
   | "unstar"
@@ -38,8 +36,6 @@ export type NavMenuActionId =
   | "rename"
   | "leave"
   | "archive"
-  | "filter-host"
-  | "settings"
   | "remove";
 
 function withCopy(
@@ -113,58 +109,6 @@ export function channelMenu(input: ChannelMenuInput): readonly NavMenuItem[] {
   return items;
 }
 
-export interface AgentMenuInput {
-  readonly unreadCount: number;
-  /** The agent runs in a thread on one of the reader's hosts. */
-  readonly hostBound: boolean;
-  readonly hostLabel: string | null;
-  /** The bound engine thread, when the reader owns one. */
-  readonly threadId: string | null;
-  /** The server lets this reader rename and remove it: its owner, or an owner or admin here. */
-  readonly mayManage: boolean;
-  /** The list is already narrowed to this agent's host. */
-  readonly filteredToHost: boolean;
-  readonly can: {
-    readonly openDm: boolean;
-    readonly markRead: boolean;
-    readonly rename: boolean;
-    readonly filterHost: boolean;
-    readonly settings: boolean;
-    readonly remove: boolean;
-  };
-}
-
-/** An agent, whether it opens a host thread, a hosted connection or an external one. */
-export function agentMenu(input: AgentMenuInput): readonly NavMenuItem[] {
-  const items: NavMenuItem[] = [{ id: "open", label: "Open agent" }];
-  // A host-bound agent opens its thread, so its messages need their own way in.
-  if (input.can.openDm && input.hostBound) items.push({ id: "open-dm", label: "Open DM" });
-  if (input.can.markRead) {
-    items.push({ id: "mark-read", label: "Mark read", disabled: input.unreadCount <= 0 });
-  }
-  if (input.can.rename && input.mayManage) items.push({ id: "rename", label: "Rename agent" });
-  if (input.can.filterHost && input.hostBound && input.hostLabel && !input.filteredToHost) {
-    items.push({ id: "filter-host", label: `Filter by ${input.hostLabel}` });
-  }
-  withCopy(items, [
-    { id: "copy-link", label: "Link" },
-    { id: "copy-name", label: "Name" },
-    { id: "copy-id", label: "Agent ID" },
-    input.threadId ? { id: "copy-thread-id", label: "Thread ID" } : null,
-  ]);
-  // There is no page for one agent: its settings are its row on the Agents page.
-  if (input.can.settings) items.push({ id: "settings", label: "Show in Agents", separatorBefore: true });
-  if (input.can.remove && input.mayManage) {
-    items.push({
-      id: "remove",
-      label: "Remove from workspace",
-      destructive: true,
-      ...(input.can.settings ? {} : { separatorBefore: true }),
-    });
-  }
-  return items;
-}
-
 /** A person in the workspace. */
 export function personMenu(input: {
   readonly unreadCount: number;
@@ -210,7 +154,7 @@ export function navMenuActionIds(items: readonly NavMenuItem[]): readonly NavMen
   return items.flatMap((item) => (item.children ? navMenuActionIds(item.children) : [item.id]));
 }
 
-const WEB_APP_URL = "https://commonswarm.com/app";
+const WEB_APP_URL = "https://commonswarm.com/app/#";
 
 /**
  * The address of a destination, for Copy link. A browser copies its own origin and base path.
@@ -224,7 +168,10 @@ export function navDestinationLink(
 ): string {
   const route = path.startsWith("/") ? path : `/${path}`;
   if (location && (location.protocol === "https:" || location.protocol === "http:")) {
-    return `${location.origin}${baseUrl.replace(/\/+$/, "")}${route}`;
+    // The packaged web app is a single static document. Keep its destination
+    // in the hash, matching the router selected in the upstream overlay.
+    const base = baseUrl.replace(/\/+$/, "");
+    return location.origin + (base ? base + "/#" : "") + route;
   }
   return `${WEB_APP_URL}${route}`;
 }

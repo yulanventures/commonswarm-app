@@ -172,6 +172,15 @@ export function createStockRemoteRegistry() {
     return active?.isCurrent(active.workspaceId) ? entries : NO_ENVIRONMENTS;
   }
 
+  /** Only an explicit broker denial for this live binding makes it channel-only. */
+  function isChannelWakeOnlyEnvironment(environmentId: string): boolean {
+    return Boolean(
+      active?.isCurrent(active.workspaceId) &&
+      targets.has(environmentId) &&
+      unsupportedRemoteIds.has(environmentId),
+    );
+  }
+
   function observeRemoteStock(notify: () => void): () => void {
     observers.add(notify);
     return () => {
@@ -600,6 +609,7 @@ export function createStockRemoteRegistry() {
     requestStockDirectoryRefresh,
     releaseRemoteStock,
     remoteStockEnvironments,
+    isChannelWakeOnlyEnvironment,
     observeRemoteStock,
     getRemoteStockHostUpdateTarget,
     hasLiveRemoteConnection,
@@ -619,6 +629,7 @@ const defaultStockRemoteRegistry = createStockRemoteRegistry();
 export const requestStockDirectoryRefresh = defaultStockRemoteRegistry.requestStockDirectoryRefresh;
 export const releaseRemoteStock = defaultStockRemoteRegistry.releaseRemoteStock;
 export const remoteStockEnvironments = defaultStockRemoteRegistry.remoteStockEnvironments;
+export const isChannelWakeOnlyEnvironment = defaultStockRemoteRegistry.isChannelWakeOnlyEnvironment;
 export const observeRemoteStock = defaultStockRemoteRegistry.observeRemoteStock;
 export const getRemoteStockHostUpdateTarget =
   defaultStockRemoteRegistry.getRemoteStockHostUpdateTarget;

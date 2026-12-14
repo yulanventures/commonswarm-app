@@ -122,7 +122,7 @@ export function SettingsEnvironmentsRouteScreen() {
       contentContainerStyle={{ padding: 16, gap: 12 }}
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-        <Text style={{ color: "#f0f0ed", fontSize: 18, fontWeight: "700" }}>Hosts</Text>
+        <Text style={{ color: "#f0f0ed", fontSize: 18, fontWeight: "700" }}>Computers</Text>
         <Pressable
           onPress={refreshHosts}
           style={{
@@ -170,7 +170,9 @@ export function SettingsEnvironmentsRouteScreen() {
             padding: 16,
           }}
         >
-          <Text style={{ color: "#969ba5", fontSize: 14 }}>No hosts registered</Text>
+          <Text style={{ color: "#969ba5", fontSize: 14 }}>
+            {directoryInScope ? "No computers on this account" : "Checking computers"}
+          </Text>
         </View>
       ) : (
         rows.map((row) => (
@@ -221,9 +223,6 @@ export function SettingsEnvironmentsRouteScreen() {
                   Socket: {row.liveConnectionState}
                 </Text>
               ) : null}
-              <Text style={{ color: "#969ba5", fontSize: 12 }}>
-                PQ v{row.pqProtocolFloor}
-              </Text>
               {row.lastSeenAt ? (
                 <Text style={{ color: "#777e88", fontSize: 12 }}>
                   Seen {formatCompactTimestamp(row.lastSeenAt)}

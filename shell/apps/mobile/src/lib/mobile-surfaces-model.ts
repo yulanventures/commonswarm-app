@@ -21,6 +21,7 @@ import {
   type MobileFilePreviewDecision,
   type MobileFilePreviewInput,
 } from "../file-preview.ts";
+import { isPeopleConversation } from "./mobile-inbox.ts";
 import type { MobileHostDirectoryDeviceSummary } from "./mobile-stock-directory.ts";
 
 export interface MobileTabBadges {
@@ -31,8 +32,9 @@ export interface MobileTabBadges {
 export function resolveMobileTabBadges(
   state: Pick<
     WorkspaceControllerState,
-    "channels" | "conversations" | "waitingAsksTotal" | "waitingTodosTotal" | "waitingAsks" | "waitingTodos"
+    "channels" | "waitingAsksTotal" | "waitingTodosTotal" | "waitingAsks" | "waitingTodos"
   > | null,
+  directMessages: readonly { readonly unreadCount: number }[],
 ): MobileTabBadges {
   if (!state) {
     return Object.freeze({ chatUnread: 0, waitingCount: 0 });
@@ -41,7 +43,7 @@ export function resolveMobileTabBadges(
   for (const ch of state.channels) {
     if (!ch.archivedAt && ch.unreadCount > 0) chatUnread += ch.unreadCount;
   }
-  for (const conv of state.conversations) {
+  for (const conv of directMessages) {
     if (conv.unreadCount > 0) chatUnread += conv.unreadCount;
   }
   const asks = Math.max(state.waitingAsksTotal, state.waitingAsks.length);
@@ -52,14 +54,23 @@ export function resolveMobileTabBadges(
   });
 }
 
-/** Hide other owners' agents until the owner Ask flow ships. */
-export function selectOwnedRosterAgents<T extends { readonly ownerUserId: string }>(
+/** A directory binding can outlive its thread. Older rosters omit the flag,
+ * so the inbox must still verify the binding with the current host. */
+export function selectOwnedRosterAgents<T extends {
+  readonly ownerUserId: string;
+  readonly isThreadAgent?: boolean;
+  readonly transport?: string;
+}>(
   roster: readonly T[],
   viewerUserId: string | null | undefined,
 ): readonly T[] {
   const viewerId = viewerUserId?.trim().toLowerCase();
   if (!viewerId) return Object.freeze([]);
-  return Object.freeze(roster.filter((agent) => agent.ownerUserId.trim().toLowerCase() === viewerId));
+  return Object.freeze(roster.filter((agent) =>
+    agent.ownerUserId.trim().toLowerCase() === viewerId &&
+    agent.isThreadAgent !== false &&
+    (agent.transport === undefined || agent.transport === "local"),
+  ));
 }
 
 export interface MobileFeedListItem {
@@ -116,7 +127,8 @@ export function buildMobileFeedLists(
       });
     });
 
-  const dmItems: MobileFeedListItem[] = [...conversations]
+  const dmItems: MobileFeedListItem[] = conversations
+    .filter((conv) => isPeopleConversation(conv))
     .sort((a, b) => {
       const timeA = a.lastActivityAt ? Date.parse(a.lastActivityAt) : 0;
       const timeB = b.lastActivityAt ? Date.parse(b.lastActivityAt) : 0;

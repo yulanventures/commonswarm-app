@@ -4,13 +4,11 @@ import type { ChannelMenuId, ThreadChannelMenu } from "./agent-channel-menu.ts";
 export type CommonSwarmThreadActionMenuId =
   | ChannelMenuId
   | "cs-copy-agent-link"
-  | "cs-open-dm"
   | "cs-agent-settings"
   | "cs-remove-agent";
 
 const COMMONSWARM_THREAD_ACTION_IDS: ReadonlySet<string> = new Set<CommonSwarmThreadActionMenuId>([
   "cs-copy-agent-link",
-  "cs-open-dm",
   "cs-agent-settings",
   "cs-remove-agent",
 ]);

@@ -101,6 +101,6 @@ export function captureNewAgent(state: string, runtime: WebShellRuntime) {
         engineBundled: true, bundledEngineSha256: null, appVersion: "1", engineReady: true, brokerReady: true,
         relayReady: true, upgradeApplied: false, errorCode: null, errorMessage: null,
       }}
-      onClose={() => {}} onLaunched={() => {}} onConnectExternal={() => {}} />
+      onClose={() => {}} onLaunched={() => {}} />
   );
 }

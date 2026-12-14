@@ -2,7 +2,7 @@ import { useCallback } from "react";
 import type { MentionAdmission } from "../../../../packages/runtime/src/index.ts";
 import { ChatView, type ChatViewProps } from "../chat/ChatView.tsx";
 import type { ChannelAccess } from "./channel-access.ts";
-import { useOptionalOwnerHostDirectory } from "./host-directory-context.tsx";
+import { useCompanyShellActions, useOptionalOwnerHostDirectory } from "./host-directory-context.tsx";
 import { useCompanyWorkspace, useFileActions } from "./workspace.tsx";
 
 export function CompanyChat(
@@ -18,6 +18,7 @@ export function CompanyChat(
 ) {
   const { runtime, state } = useCompanyWorkspace();
   const directory = useOptionalOwnerHostDirectory()?.snapshot;
+  const shellActions = useCompanyShellActions();
   const agentHostLabelFor = useCallback((principalId: string) => {
     if (!directory || directory.workspaceId !== state.activeWorkspaceId) return undefined;
     const entry = directory.bindingsByPrincipalId.get(principalId.toLowerCase());
@@ -56,6 +57,10 @@ export function CompanyChat(
 
   return (
     <ChatView
+      {...(shellActions ? {
+        agentStatusFor: shellActions.agentStatusFor,
+        agentStatusActionFor: shellActions.openThreadFor,
+      } : {})}
       {...props}
       activeFeed={state.activeFeed}
       channels={state.channels}
@@ -86,7 +91,10 @@ export function CompanyChat(
       onPostSignal={async (input) => {
         // False means nothing was sent. An accepted message resolves true even when it
         // cannot be shown yet, so it is never offered for sending twice.
-        const sent = await runtime.controller.postSignal(input);
+        const sent = await runtime.controller.postSignal({
+          ...input,
+          threadAgentIds: new Set(state.roster.map((agent) => agent.principalId.toLowerCase())),
+        });
         if (!sent) throw new Error("Message was not sent.");
       }}
       onLoadAttachment={loadAttachment}

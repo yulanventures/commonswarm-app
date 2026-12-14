@@ -281,6 +281,34 @@ async function assertMentionRefused(channel: Awaited<ReturnType<typeof openMenti
   assert.deepEqual(channel.posts(), []);
 }
 
+test("channel mentions cannot address a hidden CLI agent or one whose thread disappeared during send", async (t) => {
+  const channel = await openMentionChannel(t, newBuilder);
+  const body = "@Builder check this";
+  await assert.rejects(channel.controller.postSignal({ body, threadAgentIds: new Set() }), ChatSendRefusedError);
+  const unbound = { ...newBuilder, is_thread_agent: false };
+  channel.refreshWith([unbound]);
+  await assert.rejects(channel.controller.postSignal({
+    body, threadAgentIds: new Set([newBuilder.principal_id]),
+  }), ChatSendRefusedError);
+  assert.deepEqual(channel.posts(), []);
+});
+
+test("a typed channel mention without a picker cannot target an unbound or external agent", async (t) => {
+  const current = { ...newBuilder, is_thread_agent: true };
+  for (const agent of [
+    { ...newBuilder, is_thread_agent: false },
+    { ...newBuilder, transport: "hosted_mcp" },
+  ]) {
+    await assertMentionRefused(await openMentionChannel(t, agent));
+    const refreshed = await openMentionChannel(t, current);
+    refreshed.refreshWith([agent]);
+    await assertMentionRefused(refreshed);
+  }
+  const channel = await openMentionChannel(t, current);
+  assert.equal(await channel.controller.postSignal({ body: "@Builder check this" }), true);
+  assert.equal(channel.posts().length, 1);
+});
+
 test("a refresh that hands the named agent to the sender refuses the send", async (t) => {
   const channel = await openMentionChannel(t, builder);
   channel.refreshWith([{ ...builder, owner_user_id: senderId }]);
@@ -435,7 +463,7 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     if (req.resource === "roster") {
       // The roster view's own columns, for a live agent and for one that was removed.
       return { agents: [
-        { principal_id: agentId, workspace_id: wsId, name: "Builder", owner_user_id: "00000000-0000-4000-8000-000000000001", transport: "local", turn_only: false, model: "claude", revoked_at: null },
+        { principal_id: agentId, workspace_id: wsId, name: "Builder", owner_user_id: "00000000-0000-4000-8000-000000000001", transport: "local", turn_only: false, is_thread_agent: true, model: "claude", revoked_at: null },
         { principal_id: removedAgentId, workspace_id: wsId, name: "Old Hand", owner_user_id: "00000000-0000-4000-8000-000000000001", transport: "local", turn_only: false, model: null, revoked_at: "2026-11-01T09:00:00Z" },
       ] };
     }
@@ -578,6 +606,7 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
   const historyRead = transport.readLog.findLast((r) => r.resource === "conversation_history")!;
   assert.deepEqual(historyRead.payload, { conversation_id: chGeneral, limit: 50, include_mentions: true, include_reactions: true });
   assert.equal(st.roster.length, 1);
+  assert.equal(st.roster[0]?.isThreadAgent, true);
   // The Brain reads are closed to people on the server, so the load no longer sends them.
   assert.equal(st.brainTopics.length, 0);
   assert.equal(transport.readLog.some((r) => r.resource === "memory_search" || r.resource === "memory_get"), false);
@@ -1061,7 +1090,7 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     const reader = transport.readResponder;
     let st = controller.getState();
     // The roster carries no state of its own, and a removed agent is not on it.
-    assert.deepEqual(st.roster, [{ principalId: agentId, name: "Builder", ownerUserId: viewerId, transport: "local", turnOnly: false, model: "claude" }]);
+    assert.deepEqual(st.roster, [{ principalId: agentId, name: "Builder", ownerUserId: viewerId, transport: "local", turnOnly: false, isThreadAgent: true, model: "claude" }]);
     assert.equal(agentLive(st.overview, agentId)?.work, "working");
     assert.equal(agentDoingTitle(agentLive(st.overview, agentId)), "Ship A1");
     assert.equal(workingAgentCount(st.roster, st.overview), 1);
@@ -1323,197 +1352,6 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     assert.equal(transport.commandLog.length, commandsBefore, "no removal");
   }
 
-  // 6k. Adding an agent the person already has: the directory, filtered for this workspace,
-  // and one command per agent.
-  {
-    const reader = transport.readResponder;
-    const sibling = "10000000-0000-4000-8000-0000000000aa";
-    const place = (workspaceId: string, org: string, revokedAt: string | null = null) => ({ workspace_id: workspaceId, workspace_name: "W", org_id: org, org_name: "O", added_at: "2026-11-01T00:00:00Z", revoked_at: revokedAt, archived_at: null });
-    const mine = (n: string, name: string, transport: string, workspaces: unknown[]) => ({ principal_id: `40000000-0000-4000-8000-0000000000${n}`, name, model: null, transport, created_at: "x", revoked_at: null, workspaces });
-    const directory = [
-      mine("01", "Builder", "local", [place(wsId, orgId)]),
-      mine("b2", "zeta", "local", [place(sibling, orgId)]),
-      mine("b3", "Alpha", "hosted_mcp", [place(sibling, orgId)]),
-      mine("b4", "Elsewhere", "local", [place(sibling, "70000000-0000-4000-8000-0000000000ff")]),
-    ];
-    const directoryAnswer = (answer: Record<string, unknown> | Error) => {
-      transport.readResponder = async (req, pinned) => {
-        if (req.resource !== "account_agents") return reader(req, pinned);
-        if (answer instanceof Error) throw answer;
-        return answer;
-      };
-    };
-    assert.equal(controller.getState().workspaces[0]!.orgId, orgId, "the workspace's organization comes with the workspace list");
-
-    directoryAnswer({ agents: directory });
-    const opened = controller.beginAgentAdd();
-    assert.deepEqual((await opened.list()).map((agent) => agent.name), ["Alpha", "zeta"], "this organization's, not already here, in name order");
-    assert.deepEqual(transport.readLog.at(-1), { resource: "account_agents" }, "the directory is the account's: no workspace on the read");
-
-    // None of these is "none can be added".
-    directoryAnswer(new Error("that read failed"));
-    await assert.rejects(opened.list(), /that read failed/);
-    directoryAnswer({ agents: null });
-    await assert.rejects(opened.list(), /did not answer with a list/);
-    directoryAnswer({});
-    await assert.rejects(opened.list(), /did not answer with a list/);
-    // An empty directory is an answer.
-    directoryAnswer({ agents: [] });
-    assert.deepEqual(await opened.list(), []);
-    directoryAnswer({ agents: directory });
-
-    // The workspace list came without an organization: nothing can be filtered, and that is a
-    // failure to know, not "none". (The directory is not even read.)
-    transport.readResponder = async (req, pinned) =>
-      req.resource === "workspaces" ? { workspaces: [{ workspace_id: wsId, name: "HQ", archived_at: null }] } : req.resource === "account_agents" ? { agents: directory } : reader(req, pinned);
-    await controller.refreshWorkspaces();
-    assert.equal(controller.getState().workspaces[0]!.orgId, null);
-    const directoryReads = () => transport.readLog.filter((r) => r.resource === "account_agents").length;
-    const before = directoryReads();
-    const unknownYet = controller.beginAgentAdd();
-    await assert.rejects(unknownYet.list(), /organization is not known/);
-    assert.equal(directoryReads(), before);
-    directoryAnswer({ agents: directory });
-    await controller.refreshWorkspaces();
-    assert.equal(controller.getState().workspaces[0]!.orgId, orgId);
-    // The same opening, tried again once the workspace list has it: it succeeds.
-    assert.deepEqual((await unknownYet.list()).map((agent) => agent.name), ["Alpha", "zeta"]);
-
-    const zeta = "40000000-0000-4000-8000-0000000000b2";
-    const alpha = "40000000-0000-4000-8000-0000000000b3";
-
-    // After an add whose answer nobody could read: only the directory showing the agent in this
-    // workspace, live, means it happened.
-    assert.equal(await opened.membership(agentId), "member", "Builder is here");
-    // zeta is in a sibling workspace and has no entry for this one. That is absence, not an
-    // answer: the view lists an agent's places only in workspaces the reader is a member of.
-    assert.equal(await opened.membership(zeta), "unknown", "no entry for this workspace is not 'not here'");
-    // "Not here" is said only when a row shows it: its place in this workspace marked removed.
-    directoryAnswer({ agents: directory.map((row) => (row.principal_id === zeta ? { ...row, workspaces: [...row.workspaces, { ...place(wsId, orgId), revoked_at: "2026-11-30T00:00:00Z" }] } : row)) });
-    assert.equal(await opened.membership(zeta), "not_member", "its place here is marked removed");
-    // A place marked removed in another workspace says nothing about this one.
-    directoryAnswer({ agents: directory.map((row) => (row.principal_id === alpha ? { ...row, workspaces: [{ ...place(sibling, orgId), revoked_at: "2026-11-30T00:00:00Z" }] } : row)) });
-    assert.equal(await opened.membership(alpha), "unknown", "removed from a sibling workspace, no entry for this one");
-    directoryAnswer({ agents: directory.map((row) => (row.principal_id === zeta ? { ...row, workspaces: [...row.workspaces, { ...place(wsId, orgId), revoked_at: "2026-11-30T00:00:00Z" }] } : row)) });
-    assert.equal(await opened.membership(zeta.toUpperCase()), "not_member", "ids are compared without case");
-    directoryAnswer({ agents: directory });
-    assert.equal(await opened.membership("40000000-0000-4000-8000-0000000000ff"), "unknown", "no row for it is not an answer either way");
-    directoryAnswer({ agents: directory.map((row) => (row.principal_id === agentId ? { ...row, revoked_at: "2026-11-30T00:00:00Z" } : row)) });
-    assert.equal(await opened.membership(agentId), "not_member", "removed for good is not here, whatever its place says");
-    directoryAnswer({ agents: directory.filter((row) => row.principal_id !== zeta) });
-    assert.equal(await opened.membership(zeta), "unknown", "gone from the offered list, and not shown as here: not proof of an add");
-    directoryAnswer(new Error("that read failed"));
-    await assert.rejects(opened.membership(zeta), /that read failed/);
-    directoryAnswer({ agents: null });
-    await assert.rejects(opened.membership(zeta), /did not answer with a list/);
-    directoryAnswer({ agents: directory });
-
-    // One command, with exactly the two keys; one request id per agent for this opening.
-    await opened.add(zeta);
-    const first = transport.commandLog.at(-1)!;
-    assert.deepEqual(first, { commandId: first.commandId, workspaceId: wsId, command: { kind: "add_agent_to_workspace", principal_id: zeta } });
-    await opened.add(zeta);
-    assert.equal(transport.commandLog.at(-1)!.commandId, first.commandId, "the same agent again is the same request");
-    await opened.add(alpha);
-    assert.notEqual(transport.commandLog.at(-1)!.commandId, first.commandId, "another agent is another request");
-    await controller.beginAgentAdd().add(zeta);
-    assert.notEqual(transport.commandLog.at(-1)!.commandId, first.commandId, "a new opening is a new request");
-
-    // A refusal is thrown as the transport threw it.
-    const commands = transport.commandResponder;
-    const refused = Object.assign(new Error("refused"), { name: "CloudTransportError", status: 403, code: "forbidden" });
-    transport.commandResponder = async () => {
-      throw refused;
-    };
-    await assert.rejects(opened.add(alpha), (error: unknown) => error === refused);
-    assert.deepEqual(addRefusal(refused), { decided: true, message: "The server refused to add this agent. Nothing changed." });
-    transport.commandResponder = commands;
-
-    // Bound to the view it was opened in: leave the workspace and come back, and it reads and
-    // sends nothing.
-    await controller.selectWorkspace("10000000-0000-4000-8000-0000000000ee");
-    await controller.selectWorkspace(wsId);
-    assert.equal(opened.isCurrent(), false);
-    const [reads, sent] = [transport.readLog.length, transport.commandLog.length];
-    await assert.rejects(opened.list(), (error: Error) => error.name === "StaleContextError");
-    await assert.rejects(opened.membership(zeta), (error: Error) => error.name === "StaleContextError");
-    await assert.rejects(opened.add(zeta), (error: Error) => error.name === "StaleContextError");
-    assert.deepEqual([transport.readLog.length, transport.commandLog.length], [reads, sent], "no directory read and no add");
-    transport.readResponder = reader;
-  }
-
-  // 6l. Watching for an agent the person connects from its own app: nothing is sent, the
-  // person's own agents are read fresh and by owner, and only a new live row is a join.
-  {
-    const reader = transport.readResponder;
-    const me = controller.getState().activeAccount!.userId;
-    const other = "00000000-0000-4000-8000-0000000000aa";
-    const seat = (n: string, name: string, owner: string, transportKind: string, revokedAt: string | null = null) => ({ principal_id: `50000000-0000-4000-8000-0000000000${n}`, workspace_id: wsId, owner_user_id: owner, name, transport: transportKind, model: null, revoked_at: revokedAt });
-    const rosterAnswer = (answer: unknown[] | Error | null) => {
-      transport.readResponder = async (req, pinned) => {
-        if (req.resource !== "roster" || !req.payload?.ownerUserId) return reader(req, pinned);
-        if (answer instanceof Error) throw answer;
-        return { agents: answer };
-      };
-    };
-    const here = [seat("01", "Builder", me, "local"), seat("02", "Claude", me, "hosted_mcp"), seat("03", "Gone", me, "hosted_mcp", "2026-11-30T00:00:00Z")];
-
-    const [sentBefore] = [transport.commandLog.length];
-    const watch = controller.beginAgentConnect();
-    assert.equal(watch.isCurrent(), true);
-    // Before the agents that were here have been read, nothing can be called new.
-    rosterAnswer(here);
-    await assert.rejects(watch.joined(""), /has not read the agents/);
-    // A failed first read is "not watching", never "none were here".
-    rosterAnswer(new Error("that read failed"));
-    await assert.rejects(watch.begin(), /that read failed/);
-    rosterAnswer(here);
-    await assert.rejects(watch.joined(""), /has not read the agents/, "every existing agent would otherwise be announced as joined");
-    rosterAnswer(null);
-    await assert.rejects(watch.begin(), /did not answer with a list/);
-
-    rosterAnswer(here);
-    await watch.begin();
-    // The read is this watch's own: the roster, for this workspace, for this person only.
-    assert.deepEqual(transport.readLog.at(-1), { resource: "roster", workspaceId: wsId, payload: { ownerUserId: me } });
-    assert.equal(await watch.joined(""), null, "nothing new yet");
-
-    // Not a join: a local agent, someone else's agent, a row marked removed, an agent already here.
-    rosterAnswer([...here, seat("04", "Terminal", me, "local"), seat("05", "Theirs", other, "hosted_mcp"), seat("06", "Left", me, "hosted_mcp", "2026-11-30T00:00:00Z")]);
-    assert.equal(await watch.joined(""), null);
-    // A join: the person's own, connected through an app, live now and not live then.
-    rosterAnswer([...here, seat("07", "Planner", me, "hosted_mcp")]);
-    assert.equal((await watch.joined(""))?.name, "Planner");
-    assert.equal((await watch.joined(" planner "))?.name, "Planner", "a typed name matches without case or outer spaces");
-    assert.equal(await watch.joined("Scout"), null, "a typed name that is not the new agent's is not a match");
-    // An agent that was removed when the watch began and is live again counts: it joined.
-    rosterAnswer([seat("01", "Builder", me, "local"), seat("02", "Claude", me, "hosted_mcp"), seat("03", "Gone", me, "hosted_mcp")]);
-    assert.equal((await watch.joined(""))?.name, "Gone");
-    // A read that fails, or is not a list, is thrown: never "nobody joined".
-    rosterAnswer(new Error("that read failed"));
-    await assert.rejects(watch.joined(""), /that read failed/);
-    rosterAnswer(null);
-    await assert.rejects(watch.joined(""), /did not answer with a list/);
-    assert.equal(transport.commandLog.length, sentBefore, "watching sends no command");
-
-    // Beginning again reads again: what is here now is what a later join is measured against.
-    rosterAnswer([...here, seat("07", "Planner", me, "hosted_mcp")]);
-    await watch.begin();
-    assert.equal(await watch.joined(""), null, "Planner was already here when this watch began again");
-
-    // Bound to the view it was opened in: leave the workspace and come back, and it reads nothing.
-    await controller.selectWorkspace("10000000-0000-4000-8000-0000000000ee");
-    await controller.selectWorkspace(wsId);
-    assert.equal(watch.isCurrent(), false);
-    const reads = transport.readLog.length;
-    await assert.rejects(watch.joined(""), (error: Error) => error.name === "StaleContextError");
-    await assert.rejects(watch.begin(), (error: Error) => error.name === "StaleContextError");
-    // A watch whose beginning failed is not watching, whatever the reason.
-    await assert.rejects(watch.joined(""), /has not read the agents/);
-    assert.equal(transport.readLog.length, reads, "no read once the view has changed");
-    transport.readResponder = reader;
-  }
-
   // 6m. Confirming one's own access to Lists & docs: one bound question, one request id per role,
   // a refusal is the server's reason, an answer nobody can read is not one, and the to-do list
   // read back is the proof.
@@ -1641,36 +1479,19 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     await controller.beginAgentRemoval(agentId).remove("workspace");
     assert.deepEqual(transport.commandLog.at(-1)!.command, { kind: "remove_agent_from_workspace", principal_id: agentId });
 
-    // The same for "add an agent": opened by Alice, then Bob is the active account in the same
-    // workspace. Alice's opening reads no directory and adds nothing as Bob.
-    const asAlice = controller.beginAgentAdd();
     // And for confirming Lists & docs access: opened by Alice.
     const accessAsAlice = controller.beginListsAccess();
-    // And for a watch for an agent connecting from its app: begun by Alice, it has read who was here.
-    const watchAsAlice = controller.beginAgentConnect();
-    await watchAsAlice.begin();
-    assert.equal(await watchAsAlice.joined(""), null);
     await accounts.switchAccount(bobAccount.loginId);
     await controller.loadAccountOverview();
     await controller.selectWorkspace(wsId);
     assert.equal(controller.getState().activeAccount?.loginId, bobAccount.loginId);
     assert.equal(controller.getState().activeWorkspaceId, wsId);
-    assert.equal(asAlice.isCurrent(), false);
-    const [addReads, addSent] = [transport.readLog.length, transport.commandLog.length];
-    await assert.rejects(asAlice.list(), (error: Error) => error.name === "StaleContextError");
-    await assert.rejects(asAlice.add(agentId), (error: Error) => error.name === "StaleContextError");
-    assert.deepEqual([transport.readLog.length, transport.commandLog.length], [addReads, addSent], "no directory read and no add as Bob for an opening Alice made");
-    // Alice's watch reads nothing as Bob, in the same workspace: no agent of Bob's is ever
-    // measured against who was here for Alice.
-    assert.equal(watchAsAlice.isCurrent(), false);
-    await assert.rejects(watchAsAlice.joined(""), (error: Error) => error.name === "StaleContextError");
-    await assert.rejects(watchAsAlice.begin(), (error: Error) => error.name === "StaleContextError");
-    assert.equal(transport.readLog.length, addReads, "no read as Bob for a watch Alice began");
+    const [accessReads, accessSent] = [transport.readLog.length, transport.commandLog.length];
     // Alice's Lists & docs confirmation sends and reads nothing as Bob, in the same workspace.
     assert.equal(accessAsAlice.isCurrent(), false);
     await assert.rejects(accessAsAlice.confirm("editor"), (error: Error) => error.name === "StaleContextError");
     await assert.rejects(accessAsAlice.readBack(), (error: Error) => error.name === "StaleContextError");
-    assert.deepEqual([transport.readLog.length, transport.commandLog.length], [addReads, addSent], "no confirmation and no read as Bob for one Alice opened");
+    assert.deepEqual([transport.readLog.length, transport.commandLog.length], [accessReads, accessSent], "no confirmation and no read as Bob for one Alice opened");
     transport.readResponder = reader;
   }
 

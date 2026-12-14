@@ -32,8 +32,6 @@ export function SidebarContent({
       ) : null}
       <div
         data-slot="sidebar-upstream-threads"
-        data-cs-has-threads={slots.hasUpstreamThreads ? "true" : "false"}
-        data-cs-hide-threads={slots.hideUpstreamThreads ? "true" : "false"}
         className="flex min-w-0 flex-col"
       >
         {children}

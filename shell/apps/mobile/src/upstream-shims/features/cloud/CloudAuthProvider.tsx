@@ -35,6 +35,7 @@ import {
   createProductionPqCryptoProvider,
 } from "../../../native-adapters.ts";
 import { releaseRemoteStock } from "../../lib/stock-transport.ts";
+import { installThreadOutboxDelivery } from "../../state/threadOutboxDelivery";
 
 export interface CommonSwarmAuthContextValue {
   readonly ready: boolean;
@@ -157,10 +158,11 @@ export function CloudAuthProvider({
           return;
         }
 
-        const resolvedPqProvider = injectedPqProvider ?? createProductionPqCryptoProvider();
+        const resolvedPqProvider = injectedPqProvider ?? resolvedHost.pqProvider ?? createProductionPqCryptoProvider();
         const resolvedWsFactory = injectedWebSocketFactory ?? createMobileRelayWebSocketFactory();
         directoryController = startMobileStockDirectory({
           host: resolvedHost,
+          installThreadOutboxDelivery,
           pqProvider: resolvedPqProvider,
           webSocketFactory: resolvedWsFactory,
           isHidden: () => AppState.currentState !== "active",

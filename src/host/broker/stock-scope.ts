@@ -23,6 +23,8 @@ export interface StockBinding {
   readonly allowTerminal?: boolean;
   readonly allowAcceptAlways?: boolean;
   readonly canWrite?: boolean;
+  /** An owner can inspect this local binding, but it is not a private chat. */
+  readonly channelWakeOnly?: true;
   readonly localOwner?: boolean;
   readonly keyId?: string;
   readonly role: "owner" | "admin" | "member" | "viewer";
@@ -175,6 +177,7 @@ export function sameStockBinding(a: StockBinding, b: StockBinding): boolean {
     a.engineId === b.engineId && a.deviceId === b.deviceId && a.deviceGeneration === b.deviceGeneration &&
     a.bindingId === b.bindingId && a.epoch === b.epoch && a.role === b.role &&
     a.runtimeCeiling === b.runtimeCeiling && a.provider === b.provider && a.canWrite === b.canWrite &&
+    a.channelWakeOnly === b.channelWakeOnly &&
     a.workspaceRoot === b.workspaceRoot && a.allowTerminal === b.allowTerminal &&
     a.allowAcceptAlways === b.allowAcceptAlways && Boolean(a.localOwner) === Boolean(b.localOwner) &&
     sameStringList(a.allowedProviders, b.allowedProviders) &&

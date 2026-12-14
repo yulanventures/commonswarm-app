@@ -446,6 +446,29 @@ export function resolveRemoteRowNavigation(input: {
   return { kind: "none" };
 }
 
+interface ThreadPlacement {
+  readonly threadId: string;
+  readonly hostId: string;
+  readonly remoteId?: string;
+}
+
+/** Never redirect a clicked thread to a newer placement of the same channel identity. */
+export function agentThreadBinding(
+  directory: OwnerHostDirectorySnapshot,
+  principalId: string,
+  placement?: ThreadPlacement,
+): OwnerHostBindingEntry | undefined {
+  const key = principalId.toLowerCase();
+  if (!placement) return directory.bindingsByPrincipalId.get(key);
+  const host = directory.hosts.find((row) => row.deviceId === placement.hostId);
+  if (!host) return undefined;
+  const binding = host.bindings.find((row) => !row.revokedAt &&
+    row.principalId.toLowerCase() === key && row.engineThreadId === placement.threadId &&
+    (host.isLocalMac ? !placement.remoteId :
+      placement.remoteId === remoteStockEnvironmentId(row.bindingId, row.bindingEpoch, host.deviceGeneration)));
+  return binding && { host, binding };
+}
+
 /**
  * Resolve remote navigation for the direct-agent shortcut (`handleOpenDirectAgent`).
  * Checks current scope-matched directory trust BEFORE inspecting cached remote transports.
@@ -455,13 +478,14 @@ export function resolveDirectAgentRemoteNavigation(input: {
   readonly hostDirectory: OwnerHostDirectorySnapshot;
   readonly remote: readonly RemoteStockCandidate[];
   readonly principalId: string;
+  readonly placement?: ThreadPlacement;
 }): RemoteStockNavigationDecision {
   const { scopeKey, hostDirectory, remote, principalId } = input;
   if (!scopeKey || hostDirectory.scopeKey !== scopeKey || !hostDirectory.directoryLoaded) {
     return { kind: "none" };
   }
   const key = principalId.toLowerCase();
-  const bindingEntry = hostDirectory.bindingsByPrincipalId.get(key);
+  const bindingEntry = agentThreadBinding(hostDirectory, key, input.placement);
   if (!bindingEntry || bindingEntry.host.isLocalMac) {
     return { kind: "none" };
   }
@@ -496,13 +520,14 @@ export function findConnectingRemoteStockCandidate<T extends RemoteStockCandidat
   readonly hostDirectory: OwnerHostDirectorySnapshot;
   readonly remote: readonly T[];
   readonly principalId: string;
+  readonly placement?: ThreadPlacement;
 }): T | null {
   const { scopeKey, hostDirectory, remote, principalId } = input;
   if (!scopeKey || hostDirectory.scopeKey !== scopeKey || !hostDirectory.directoryLoaded) {
     return null;
   }
   const key = principalId.toLowerCase();
-  const bindingEntry = hostDirectory.bindingsByPrincipalId.get(key);
+  const bindingEntry = agentThreadBinding(hostDirectory, key, input.placement);
   if (!bindingEntry || bindingEntry.host.isLocalMac) {
     return null;
   }

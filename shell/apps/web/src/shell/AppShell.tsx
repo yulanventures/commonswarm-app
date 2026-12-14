@@ -4,8 +4,6 @@ import {
   computeWaitingCount,
   workingAgentCount,
   type AgentStatusIndicator,
-  type SidebarAgentRowDetail,
-  type SidebarHostFilterOption,
   type WorkspaceControllerState,
   type WorkspaceOverview,
 } from "../../../../packages/runtime/src/index.ts";
@@ -35,34 +33,15 @@ export interface AppShellProps {
   readonly invitationCount: number;
   /** Live owner engine requests mirrored into Waiting on you. */
   readonly extraWaitingCount?: number;
-  /** Bound owner agent opened directly from AgentsView without an existing cloud DM row. */
+  /** Current native thread on the owner’s computer. */
   readonly directAgent?: { readonly principalId: string; readonly name: string } | null;
   /** Fresh, workspace-matched overview for live sections, or null when stale/off-section/failed. */
   readonly liveOverview?: WorkspaceOverview | null;
-  /** Live agent status resolver for sidebar DM rows and DM stage header. */
+  /** Live status for the current thread and the workspace activity count. */
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
-  /** Host computer location resolver for owned agents in sidebar DM rows. */
-  readonly agentHostFor?: (principalId: string) => {
-    readonly deviceId?: string | null;
-    readonly label: string;
-    readonly online: boolean;
-    readonly presence?: { readonly kind: string; readonly label: string };
-    readonly isLocalMac?: boolean;
-  } | null;
-  /** Rich per-agent metadata resolver for "Agents and People" rows. */
-  readonly agentDetailFor?: (principalId: string) => SidebarAgentRowDetail | null;
-  /** Returns a click handler jumping straight to an agent's active live thread, or null. */
-  readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
-  /** Opens (or creates) a direct conversation/thread with any active workspace agent. */
-  readonly onOpenDirectAgent?: (principalId: string) => void;
   /** Opens (or creates) a direct conversation with a human workspace member. */
   readonly onOpenDirectPerson?: (userId: string) => void;
-  /** Navigates directly to a specific live host sub-thread for an owned thread agent. */
-  readonly onOpenAgentSubThread?: (deviceId: string, threadId: string) => void;
-  /** Launches or connects a new agent into the active workspace. */
   readonly onAddNewAgent?: () => void;
-  /** Opens the viewer's own existing agents from other workspaces to grant access here. */
-  readonly onAddExistingAgent?: () => void;
   /** Opens the workspace person-invitation flow. */
   readonly onInvitePerson?: () => void;
   /** Prominent metadata chip shown right beside the stage title (e.g. owned agent host location). */
@@ -76,7 +55,7 @@ export interface AppShellProps {
   readonly hideInvitations?: boolean;
   /** Additional primary navigation items in the sidebar. */
   readonly extraNavItems?: NavColumnProps["extraNavItems"];
-  /** The engine's own menu, provider mark and hover card for navigation rows. */
+  /** The engine’s thread sidebar and menus. */
   readonly navParts?: NavColumnProps["parts"];
   /** Optional footer slot content (for example the desktop update pill). */
   readonly footerExtra?: ReactNode;
@@ -86,12 +65,8 @@ export interface AppShellProps {
   readonly showSidebar?: boolean;
   /** Synchronous scope key (loginId, workspaceId, viewGeneration) fencing transient sidebar state. */
   readonly scopeKey?: string;
-  /** Optional extra host machine filter choices (for example online hosts before DMs exist). */
-  readonly hostFilterOptions?: readonly SidebarHostFilterOption[];
-  /** Lowercase principal IDs already rendered by the mounted upstream thread sidebar. */
-  readonly excludedAgentPrincipalIds?: ReadonlySet<string>;
-  /** True when the mounted upstream thread sidebar has visible threads. */
-  readonly hasUpstreamThreads?: boolean;
+  readonly agentThreads: NavColumnProps["agentThreads"];
+  readonly pendingThreads: ReactNode;
   /** When true, actions.selectFeed navigates directly to the channel or DM route. */
   readonly selectFeedOwnsNavigation?: boolean;
   readonly children: ReactNode;
@@ -137,17 +112,13 @@ function placeTitle(
   }
   if (feed?.kind === "conversation") {
     const conversation = state.conversations.find((c) => c.conversationId === feed.conversationId);
-    const peerAgentId = conversation?.peerAgentId ?? null;
     const peerUserId = conversation?.peerUserId ?? null;
-    const status = peerAgentId ? (agentStatusFor?.(peerAgentId) ?? null) : null;
     return {
-      glyph: peerAgentId ? (
-        <Avatar id={peerAgentId} name={conversation?.title ?? "Agent"} size="sm" shape="tile" status={status} cutout="ground" />
-      ) : peerUserId ? (
+      glyph: peerUserId ? (
         <Avatar id={peerUserId} name={conversation?.title ?? "Person"} size="sm" shape="round" cutout="ground" />
       ) : null,
       title: conversation?.title ?? "Direct message",
-      agentStatus: status,
+      agentStatus: null,
     };
   }
   return { glyph: null, title: SECTION_TITLES.channels, agentStatus: null };
@@ -196,7 +167,7 @@ function AppStageHeader(props: {
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, scopeKey, hostFilterOptions, excludedAgentPrincipalIds, hasUpstreamThreads = false, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, hideInvitations = false, extraNavItems, navParts, footerExtra, rawStage = false, showSidebar = true, selectFeedOwnsNavigation = false, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, scopeKey, agentThreads, pendingThreads, onOpenDirectPerson, onAddNewAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, hideInvitations = false, extraNavItems, navParts, footerExtra, rawStage = false, showSidebar = true, selectFeedOwnsNavigation = false, children }: AppShellProps) {
   const macosInset = hasMacOSInset();
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
@@ -300,18 +271,10 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               invitationCount={invitationCount}
               // A count is shown only while overview or Stage 2 live beacons are fresh.
               workingAgentCount={liveWorkingAgents}
-              {...(agentStatusFor ? { agentStatusFor } : {})}
-              {...(agentHostFor ? { agentHostFor } : {})}
-              {...(agentDetailFor ? { agentDetailFor } : {})}
-              {...(agentStatusActionFor ? { agentStatusActionFor } : {})}
-              {...(hostFilterOptions ? { hostFilterOptions } : {})}
-              {...(excludedAgentPrincipalIds ? { excludedAgentPrincipalIds } : {})}
-              hasUpstreamThreads={hasUpstreamThreads}
-              {...(onOpenDirectAgent ? { onOpenDirectAgent } : {})}
+              agentThreads={agentThreads}
+              pendingThreads={pendingThreads}
               {...(onOpenDirectPerson ? { onOpenDirectPerson } : {})}
-              {...(onOpenAgentSubThread ? { onOpenAgentSubThread } : {})}
               {...(onAddNewAgent ? { onAddNewAgent } : {})}
-              {...(onAddExistingAgent ? { onAddExistingAgent } : {})}
               {...(onInvitePerson ? { onInvitePerson } : {})}
               connectionStatus={state.connectionStatus}
               actions={actions}

@@ -494,16 +494,12 @@ test("external links: desktop bridge intercepts safe https clicks once with prev
   const webRoot = resolve(import.meta.dirname, "../apps/web/src");
   for (const relPath of [
     "chat/Markdown.tsx",
-    "agents/ConnectAgentView.tsx",
   ]) {
     const src = readFileSync(resolve(webRoot, relPath), "utf8");
     assert.match(src, /target=\{EXTERNAL_LINK_TARGET\}/, `${relPath} must set EXTERNAL_LINK_TARGET`);
     assert.match(src, /rel=\{EXTERNAL_LINK_REL\}/, `${relPath} must set EXTERNAL_LINK_REL`);
     assert.match(src, /handleExternalLinkClick/, `${relPath} must wire handleExternalLinkClick`);
   }
-  // Custom-scheme app link in ConnectAgentView stays intact without forcing target="_blank"
-  const connectSrc = readFileSync(resolve(webRoot, "agents/ConnectAgentView.tsx"), "utf8");
-  assert.match(connectSrc, /<a href=\{step\.link\.href\} rel="noopener noreferrer" data-slot="connect-link" data-app-link="">/);
 });
 
 const mentionInput: ChannelMentionInput = {

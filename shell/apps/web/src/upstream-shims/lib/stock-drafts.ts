@@ -1,4 +1,5 @@
 import { createJSONStorage } from "zustand/middleware";
+import { shallow } from "zustand/vanilla/shallow";
 
 import { useClosedViewStore } from "../closedViewStore";
 import { useComposerDraftStore } from "../composerDraftStore";
@@ -29,6 +30,7 @@ const noopStorage = createJSONStorage(() => ({
 }));
 
 let active: string | undefined;
+let activeView: string | undefined;
 
 // Detach composer drafts from global localStorage immediately on module load.
 if (memoryStorage && noopStorage) {
@@ -36,7 +38,7 @@ if (memoryStorage && noopStorage) {
   useComposerDraftStore.setState(initial, true);
 }
 
-export function resetScopedStockUserStores(): void {
+export function resetScopedStockUserStores(keepSidebar = false): void {
   resetPromptStashStore();
   resetSearchQueryHistoryStore();
   resetPullRequestReviewStore();
@@ -44,19 +46,36 @@ export function resetScopedStockUserStores(): void {
   useRightPanelStore.setState(initialRightPanel, true);
   useClosedViewStore.setState(initialClosedView, true);
   useTerminalUiStateStore.setState(initialTerminalUi, true);
-  useUiStateStore.setState(initialUiState, true);
+  if (keepSidebar) {
+    // These fields describe the full sidebar. Visited times include the
+    // environment in their key. Never carry endpoint or PR preferences over.
+    const ui = useUiStateStore.getState();
+    const next = {
+      ...initialUiState,
+      projectExpandedById: ui.projectExpandedById,
+      projectOrder: ui.projectOrder,
+      sidebarProjectScopeKeys: ui.sidebarProjectScopeKeys,
+      threadLastVisitedAtById: ui.threadLastVisitedAtById,
+    };
+    if (!shallow(ui, next)) useUiStateStore.setState(next, true);
+  } else {
+    useUiStateStore.setState(initialUiState, true);
+  }
   useDiffPanelStore.setState(initialDiffPanel, true);
 }
 
-export function setStockDraftScope(scopeKey: string | undefined): void {
-  if (active === scopeKey) return;
+export function setStockDraftScope(draftScope: string | undefined, viewScope: string | undefined): void {
+  const scopeKey = viewScope ? draftScope : undefined;
+  if (active === scopeKey && activeView === viewScope) return;
+  const keepSidebar = Boolean(viewScope) && activeView === viewScope;
   const previous = active;
   active = scopeKey;
+  activeView = viewScope;
   if (previous) {
     memory.removeItem(`commonswarm:stock:draft:${previous}`);
   }
-  resetScopedStockUserStores();
-  setStockSettingsScope(scopeKey);
+  resetScopedStockUserStores(keepSidebar);
+  setStockSettingsScope(scopeKey, viewScope);
   if (!memoryStorage || !noopStorage) return;
   const name = scopeKey ? `commonswarm:stock:draft:${scopeKey}` : "commonswarm:stock:draft:inactive";
   persist.setOptions({ name, storage: noopStorage });

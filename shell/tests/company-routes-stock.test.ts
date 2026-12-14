@@ -135,10 +135,13 @@ test("generated stock router renders company pages and discards view state on wo
     switchFixtureAccountSameWorkspace(options?: { readonly holdDirectory?: boolean }): void;
     observeFixtureDirectory(): Promise<void>;
     fixtureHostCount(): number;
+    fixtureDirectoryReady: boolean;
+    setBuilderActive(active: boolean): void;
     hasBuilderRelay(): boolean;
     refreshStarted: boolean;
     navigateTo(path: string): void;
     releaseFixtureDirectoryReads(): void;
+    refreshFixtureDirectory(): void;
     failRelay(): void;
     connectBuilder(): void;
     releaseBindings(): void;
@@ -157,7 +160,7 @@ test("generated stock router renders company pages and discards view state on wo
     };
   });
   const replacements = () => page.evaluate(() => (window as ColdWindow).replacements);
-  const activeBuilder = page.locator('[data-entity-kind="agent"][aria-current="page"]').filter({ hasText: "Builder" });
+  const activeBuilder = page.locator('[data-pending-thread][aria-current="page"]').filter({ hasText: "Builder" });
   const releaseDirectory = () => page.evaluate(() => (window as ColdWindow).releaseFixtureDirectoryReads());
   const connectBuilder = async () => {
     await page.waitForFunction(() => typeof (window as ColdWindow).connectBuilder === "function");
@@ -171,19 +174,18 @@ test("generated stock router renders company pages and discards view state on wo
     await connectBuilder();
     return page.locator('[data-slot="sidebar-inset"]').elementHandle();
   };
-  const refreshByAddingAgent = async (outcome: "keep" | "revoke" | "error" | "throw" = "keep") => {
-    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: "Add agent", exact: true }).click();
-    await page.getByRole("menuitem", { name: "Add existing agent" }).click();
-    await page.evaluate((result) => (window as ColdWindow).holdRefresh(result), outcome);
-    await page.getByRole("button", { name: "Add Helper" }).click();
+  const refreshDirectory = async (outcome: "keep" | "revoke" | "error" | "throw" = "keep") => {
+    await page.evaluate((result) => {
+      const fixture = window as ColdWindow;
+      fixture.holdRefresh(result);
+      fixture.refreshFixtureDirectory();
+    }, outcome);
     await page.waitForFunction(() => (window as ColdWindow).refreshStarted);
-    await page.keyboard.press("Escape");
-    await page.getByRole("dialog", { name: "Add existing agent" }).waitFor({ state: "hidden" });
   };
 
   await t.test("directory refresh keeps the connected thread mounted", async () => {
     const thread = await openBuilder();
-    await refreshByAddingAgent();
+    await refreshDirectory();
     assert.equal(await thread.evaluate((node) => node.isConnected), true);
     assert.equal(await activeBuilder.isVisible(), true);
     assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), true);
@@ -197,7 +199,7 @@ test("generated stock router renders company pages and discards view state on wo
   for (const outcome of ["revoke", "error", "throw"] as const) {
     await t.test(`directory refresh closes the open thread only after settlement (${outcome})`, async () => {
       const thread = await openBuilder();
-      await refreshByAddingAgent(outcome);
+      await refreshDirectory(outcome);
       assert.equal(await thread.evaluate((node) => node.isConnected), true);
       assert.equal(await activeBuilder.isVisible(), true);
       assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), true);
@@ -216,7 +218,7 @@ test("generated stock router renders company pages and discards view state on wo
     await releaseDirectory();
     const scout = page.locator('[data-agent-host-label="MacBook Pro"]');
     await scout.waitFor();
-    await refreshByAddingAgent();
+    await refreshDirectory();
     await page.evaluate((path) => {
       const w = window as ColdWindow;
       w.replacements = 0;
@@ -277,6 +279,28 @@ test("generated stock router renders company pages and discards view state on wo
     assert.equal(await hosts.filter({ hasText: "Mac mini" }).count(), 0);
   });
 
+  await t.test("a stale directory binding cannot connect until the roster admits it and is dropped on removal", async () => {
+    await page.goto("https://company.test/company/channels?cold=stale");
+    const row = page.locator("[data-pending-thread]", { hasText: "Builder" });
+    await page.locator('[data-slot="nav-column"]').waitFor();
+    await releaseDirectory();
+    await page.waitForFunction(() => (window as ColdWindow).fixtureDirectoryReady);
+    assert.equal(await row.count(), 0);
+    assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), false);
+    assert.equal(await page.evaluate(() => typeof (window as ColdWindow).connectBuilder), "undefined");
+    await page.evaluate(() => (window as ColdWindow).setBuilderActive(true));
+    await row.waitFor();
+    await row.click();
+    await row.getByText("Connecting", { exact: true }).waitFor();
+    assert.equal(new URL(page.url()).pathname, "/company/channels");
+    await connectBuilder();
+    assert.equal(new URL(page.url()).pathname, builderPath);
+    await page.evaluate(() => (window as ColdWindow).setBuilderActive(false));
+    await page.waitForURL("**/company/channels");
+    await page.waitForFunction(() => !(window as ColdWindow).hasBuilderRelay());
+    assert.equal(await row.count(), 0);
+  });
+
   await t.test("cold remote thread waits for scope, directory publication and relay registration", async () => {
     await page.goto("https://company.test" + builderPath + "?cold=remote");
     await page.locator('[data-slot="nav-column"]').waitFor();
@@ -321,7 +345,7 @@ test("generated stock router renders company pages and discards view state on wo
 
   await t.test("company and non-thread routes do not wait for the directory", async () => {
     await page.goto("https://company.test/company/roster?cold=held");
-    await page.getByRole("button", { name: "Add agent", exact: true }).first().waitFor();
+    await page.locator('[data-slot="nav-column"]').waitFor();
     assert.equal(new URL(page.url()).pathname, "/company/roster");
     await page.goto("https://company.test/issues?cold=held");
     await page.waitForURL("**/company/channels");
@@ -331,7 +355,7 @@ test("generated stock router renders company pages and discards view state on wo
   await t.test("cold Desktop thread waits for local bindings and the matching pool registration", async () => {
     const path = "/env-builder/thr-mac-mini-builder";
     await page.goto("https://company.test" + path + "?cold=local");
-    await page.locator('[data-entity-kind="agent"]', { hasText: "Builder" }).locator('[data-slot="sidebar-agent-host"]').waitFor();
+    await page.locator('[data-pending-thread]', { hasText: "Builder" }).locator('[data-slot="sidebar-agent-host"]').waitFor();
     assert.equal(await replacements(), 0);
     await page.evaluate(() => (window as ColdWindow).releaseBindings());
     await page.waitForFunction(() => (window as ColdWindow).registering);
@@ -599,7 +623,7 @@ test("generated stock router renders company pages and discards view state on wo
       }, { body, scope, privateChannel });
     await page.evaluate(() => (window as unknown as { installExternalBridge: () => void }).installExternalBridge());
     const launches = () => page.evaluate(() => (window as unknown as { fixtureLaunches: string[] }).fixtureLaunches);
-    const prose = "@Builder @Reviewer @Remote [[launch-plan]]";
+    const prose = "@Builder @Reviewer @Ops @Remote [[launch-plan]]";
     const markdown = [
       prose,
       '<svg id="raw-marker"><foreignObject></foreignObject></svg>',
@@ -646,7 +670,8 @@ test("generated stock router renders company pages and discards view state on wo
     assert.equal(await page.locator('[data-slot="mention-receipt"]').count(), 0);
     await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^hiring\b/ }).click();
     await setMessage(markdown, "current", true);
-    assert.deepEqual(await message.locator('[data-slot="mention"]').allTextContents(), ["@Reviewer"]);
+    // Only the private channel's native thread is actionable. A former MCP member stays prose.
+    assert.deepEqual(await message.locator('[data-slot="mention"]').allTextContents(), ["@Ops"]);
     assert.equal(await page.locator('[data-slot="mention-receipt"]').count(), 0);
     assert.doesNotMatch(await page.locator('[data-slot="timeline-rows"]').innerText(), /Waiting for|Delivered|Working|Seen|Owner approval/i);
     // A #general post carries no channel id and keeps its mentions in #general.
@@ -795,8 +820,10 @@ test("generated stock router renders company pages and discards view state on wo
     const open = () => page.evaluate(() => (window as unknown as { openPalette: () => void }).openPalette());
     const dialog = page.getByTestId("command-palette");
     const find = (label: string) => dialog.getByText(label, { exact: true });
+    const navBeforeSearch = await page.locator('[data-slot="nav-column"]').elementHandle();
     await open();
     await find("launch-plan").waitFor();
+    assert.ok(await navBeforeSearch?.evaluate((node) => node.isConnected), "first search kept the sidebar mounted");
     await find("billing-migration").click();
     await dialog.waitFor({ state: "hidden" });
     assert.equal((await page.locator("[data-stage-title]").innerText()).trim(), "billing-migration");
@@ -810,10 +837,10 @@ test("generated stock router renders company pages and discards view state on wo
     await page.waitForURL("**/company/dms");
     await page.locator("[data-stage-title]", { hasText: "Operations group" }).waitFor();
 
-    for (const title of ["Operations group", "Builder"]) {
-      if (title === "Builder") {
+    for (const title of ["Operations group", "Dev Raman"]) {
+      if (title === "Dev Raman") {
         await page.evaluate(() => (window as unknown as { switchMentionFeed(feed: unknown): void })
-          .switchMentionFeed({ kind: "conversation", conversationId: "dm-builder" }));
+          .switchMentionFeed({ kind: "conversation", conversationId: "dm-dev" }));
       }
       const dm = page.getByRole("textbox", { name: `Message ${title}` });
       await dm.fill("@Buil");
@@ -822,6 +849,10 @@ test("generated stock router renders company pages and discards view state on wo
       await dm.fill("");
     }
 
+    await page.evaluate(() => (window as unknown as { switchMentionFeed(feed: unknown): void })
+      .switchMentionFeed({ kind: "conversation", conversationId: "dm-builder" }));
+    await page.getByText("Conversation unavailable", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("textbox", { name: "Message Builder" }).count(), 0);
     await open();
     await find("Harbor Labs").click();
     await dialog.waitFor({ state: "hidden" });
@@ -1127,7 +1158,7 @@ test("generated stock router renders company pages and discards view state on wo
     }
   });
 
-  await t.test("each agent shows once with its host, hosts that need the person count on Settings, Agents filter, and skeleton loading frame", async () => {
+  await t.test("only actual thread bindings appear while connecting, current host labels and settings attention stay scoped", async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const nav = page.locator('[data-slot="nav-column"]');
     const settingsRow = nav.locator('[data-nav-destination="settings"]');
@@ -1148,7 +1179,7 @@ test("generated stock router renders company pages and discards view state on wo
     assert.equal(await nav.getByText("Agent threads").count(), 0);
     assert.deepEqual(await nav.locator('[data-slot="nav-section"] h2').allInnerTexts(), ["Channels", "Agents", "People"]);
     assert.equal(await nav.locator('[data-slot="sidebar-agent-host"][data-host-presence="not_paired"]').count(), 3);
-    assert.match(await nav.locator('[data-entity-kind="agent"]', { hasText: "Scout" }).innerText(), /Pair host/);
+    assert.match(await nav.locator('[data-pending-thread]', { hasText: "Scout" }).innerText(), /Pair host/);
     const unpairedSocketAttempts = await page.evaluate(
       () => (window as unknown as { relaySocketAttempts: string[] }).relaySocketAttempts,
     );
@@ -1160,14 +1191,14 @@ test("generated stock router renders company pages and discards view state on wo
     assert.equal(await nav.locator(machineRows).count(), 0);
 
     // Every agent appears exactly once, in Agents.
-    const agentTitles = await nav.locator('[data-entity-kind="agent"]').evaluateAll((rows) =>
+    const agentTitles = await nav.locator('[data-pending-thread]').evaluateAll((rows) =>
       rows.map((row) => row.querySelector(".font-medium, [data-slot='nav-row-title']")?.textContent?.trim() ?? row.textContent?.trim() ?? ""),
     );
-    assert.equal(agentTitles.length, 5);
-    for (const name of ["Builder", "Ops", "Scout", "Reviewer", "Scribe"]) {
-      assert.equal(await nav.locator('[data-entity-kind="agent"]', { hasText: name }).count(), 1, `${name} must appear once`);
+    assert.equal(agentTitles.length, 3);
+    for (const name of ["Builder", "Ops", "Scout"]) {
+      assert.equal(await nav.locator('[data-pending-thread]', { hasText: name }).count(), 1, `${name} must appear once`);
     }
-    assert.match(await nav.locator('[data-entity-kind="agent"]', { hasText: "Scout" }).innerText(), /Pair host/);
+    assert.match(await nav.locator('[data-pending-thread]', { hasText: "Scout" }).innerText(), /Pair host/);
 
     // Agent rows show host name + presence (not generic External) for host-bound seats.
     const hostBadges = await nav.locator('[data-slot="sidebar-agent-host"]').evaluateAll((els) =>
@@ -1186,67 +1217,12 @@ test("generated stock router renders company pages and discards view state on wo
       "unpaired MacBook Pro must never open a relay WebSocket",
     );
 
-    // The provider that runs each agent, from the roster's model text. No model, no mark.
-    const providers = await nav.locator('[data-slot="sidebar-agent-meta"]').evaluateAll((els) =>
-      els.map((el) => el.getAttribute("data-provider")).sort(),
-    );
-    assert.deepEqual(providers, ["claudeAgent", "claudeAgent", "claudeAgent", "codex"]);
-    assert.equal(await nav.locator('[data-slot="sidebar-agent-provider"] svg').count(), 4);
-    assert.equal(
-      await nav.locator('[data-entity-kind="agent"]', { hasText: "Scribe" }).locator('[data-slot="sidebar-agent-provider"]').count(),
-      0,
-      "an agent with no known provider gets no mark",
-    );
+    // Provider marks and hover cards come from real T3 shells (covered by the mounted sidebar test).
+    // No external-only agents or duplicate agent DMs while these hosts connect.
+    assert.doesNotMatch(await nav.innerText(), /Reviewer|Scribe|External/);
+    assert.equal(await nav.locator('[data-agents-people-filter-trigger], [data-entity-kind="agent"]').count(), 0);
 
-    // The engine's hover card on an agent row: host, provider and model, status.
-    await nav.locator('[data-entity-kind="agent"]', { hasText: "Ops" }).hover();
-    const card = page.locator('[data-agent-card="host"]');
-    await card.waitFor();
-    assert.match(await card.innerText(), /Mac mini/);
-    assert.match(await page.locator('[data-agent-card="provider"]').innerText(), /codex/i);
-    await page.mouse.move(900, 500);
-    await card.waitFor({ state: "hidden" });
-
-    // Filter menu: open, filter by Mac mini, MCP, empty Unread + MCP, then Reset.
-    const filterTrigger = nav.locator("[data-agents-people-filter-trigger]");
-    await filterTrigger.click();
-    const filterMenu = page.locator("[data-agents-people-filter-menu]");
-    await filterMenu.waitFor();
-    assert.ok((await filterMenu.innerText()).includes("Mac mini"));
-    assert.ok((await filterMenu.innerText()).includes("MacBook Pro"));
-    assert.ok((await filterMenu.innerText()).includes("MCP"));
-    assert.ok((await filterMenu.innerText()).includes("External"));
-    assert.equal(await filterMenu.locator('[data-filter-kind="people"], [data-filter-kind="agents"]').count(), 0);
-
-    await filterMenu.locator('[data-filter-runtime="host:11111111-1111-4111-8111-111111111111"]').click();
-    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor();
-    assert.equal(await nav.locator('[data-slot="agents-people-filter-count"]').innerText(), "2");
-    assert.equal(await nav.locator('[data-entity-kind]').count(), 2);
-    assert.deepEqual(await nav.locator('[data-slot="nav-section"] h2').allInnerTexts(), ["Channels", "Agents"]);
-
-    await filterMenu.locator('[data-filter-runtime="mcp"]').click();
-    assert.equal(await nav.locator('[data-entity-kind="agent"]').count(), 1);
-    assert.match(await nav.locator('[data-entity-kind="agent"]').innerText(), /Reviewer/);
-
-    // An agent whose host needs the person is itself something to attend to, so Unread keeps it.
-    await filterMenu.locator('[data-filter-kind="unread"]').click();
-    await filterMenu.locator('[data-filter-runtime="host:22222222-2222-4222-8222-222222222222"]').click();
-    assert.match(await nav.locator('[data-entity-kind="agent"]').innerText(), /Scout/);
-    await filterMenu.locator('[data-filter-runtime="mcp"]').click();
-    await page.keyboard.press("Escape");
-    await filterMenu.waitFor({ state: "hidden" });
-    await nav.locator('[data-slot="agents-people-filter-empty"]').waitFor();
-    await nav.locator('[data-slot="agents-people-filter-empty"]').getByRole("button", { name: "Reset" }).click();
-    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor({ state: "hidden" });
-
-    // Synchronous cross-account fence inside the SAME workspace:
-    // Select Account A's Mac mini filter, then synchronously switch to Account B in the same
-    // workspaceId while Account B's directory RPC is held pending. On that very first synchronous
-    // frame before async refresh completes, zero stale filter pill, host labels or host count may render.
-    await filterTrigger.click();
-    await filterMenu.locator('[data-filter-runtime="host:11111111-1111-4111-8111-111111111111"]').click();
-    await page.keyboard.press("Escape");
-    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor();
+    // Switching accounts synchronously clears all old thread references before the new read finishes.
     const syncSwitchSnapshot = await page.evaluate((gone) => {
       const w = window as unknown as {
         switchFixtureAccountSameWorkspace: (opts?: { holdDirectory?: boolean }) => void;
@@ -1284,12 +1260,7 @@ test("generated stock router renders company pages and discards view state on wo
     assert.equal((await nav.innerText()).includes("MacBook Pro"), false);
 
     // Same-login/same-workspace viewGeneration bump (no CompanyWorkspace remount):
-    // Select Account B's Linux Box filter, bump viewGeneration synchronously while RPC is held,
-    // and verify the filter pill, the host count and Linux Box vanish synchronously on that very first render frame.
-    await nav.locator("[data-agents-people-filter-trigger]").click();
-    await page.locator('[data-filter-runtime="host:33333333-3333-4333-8333-333333333333"]').click();
-    await page.keyboard.press("Escape");
-    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor();
+    // Host counts and names disappear synchronously when the generation changes.
     const syncGenSnapshot = await page.evaluate(() => {
       const w = window as unknown as {
         bumpFixtureViewGeneration: (opts?: { holdDirectory?: boolean }) => void;
@@ -1348,7 +1319,7 @@ test("generated stock router renders company pages and discards view state on wo
     await setDirectory("mixed");
     await nav.locator('[data-nav-destination="settings"][data-nav-attention="1"]').waitFor();
     await shot("sidebar-hosts-need-you");
-    await nav.locator('[data-entity-kind="agent"]', { hasText: "Scout" }).click();
+    await nav.locator('[data-pending-thread]', { hasText: "Scout" }).click();
     await page.waitForURL("**/settings/hosts");
     await page.getByRole("heading", { name: "Hosts & devices" }).waitFor();
 
@@ -1358,7 +1329,7 @@ test("generated stock router renders company pages and discards view state on wo
     await nav.locator('[data-slot="sidebar-agent-host"][data-agent-host-label="MacBook Pro"][data-host-presence="connecting"]').waitFor();
     assert.equal(await nav.locator("[data-nav-attention]").count(), 0);
     assert.equal(await nav.locator(machineRows).count(), 0);
-    assert.doesNotMatch(await nav.locator('[data-entity-kind="agent"]', { hasText: "Scout" }).innerText(), /\bPair\b/);
+    assert.doesNotMatch(await nav.locator('[data-pending-thread]', { hasText: "Scout" }).innerText(), /\bPair\b/);
 
     // Instant skeleton loading frame replaces blank "Loading workspace..." notice.
     await page.evaluate(() => {
@@ -1466,7 +1437,7 @@ test("generated stock router renders company pages and discards view state on wo
     // A direct conversation: its unread messages are marked read from the row.
     const unreadDm = nav.getByRole("button", { name: "Dev Raman 2 unread" });
     await openMenu(unreadDm);
-    assert.deepEqual(await items(), ["Open", "Mark read", "Copy conversation ID"]);
+    assert.deepEqual(await items(), ["Open DM", "Mark read", "Copy"]);
     await menu.getByRole("menuitem", { name: "Mark read" }).click();
     await page.waitForFunction(() => (window as unknown as { fixtureMenuCalls: unknown[][] }).fixtureMenuCalls
       .some((call) => call[0] === "read" && call[1] === "dm-dev"));
@@ -1477,63 +1448,15 @@ test("generated stock router renders company pages and discards view state on wo
     assert.deepEqual(await items(), ["Open", "Mark read", "Copy conversation ID"]);
     await closeMenu();
 
-    // Agent that is not on one of the reader's hosts: no thread to copy, no host to filter by.
-    const reviewer = nav.locator('[data-entity-kind="agent"]', { hasText: "Reviewer" });
-    await openMenu(reviewer);
-    assert.deepEqual(await items(), ["Open agent", "Mark read", "Rename agent", "Copy", "Show in Agents", "Remove from workspace"]);
-    await menu.getByRole("menuitem", { name: "Remove from workspace" }).click();
-    const removal = page.getByRole("dialog", { name: /Remove Reviewer/ });
-    await removal.waitFor();
-    await page.keyboard.press("Escape");
-    await removal.waitFor({ state: "hidden" });
-    assert.equal((await calls()).some((call) => call[0] === "remove-agent"), false);
-
-    // The keyboard asks for the same menu.
-    await reviewer.focus();
+    // Keyboard and context menus work for people. The standalone seat menu is gone.
+    const person = nav.getByRole("button", { name: "Workspace member", exact: true });
+    await person.focus();
     await page.keyboard.press("Shift+F10");
     await menu.waitFor();
-    assert.equal((await items())[0], "Open agent");
-    await menu.getByRole("menuitem", { name: "Show in Agents" }).click();
-    await page.waitForURL("**/company/roster");
-
-    // Host-bound agent: its messages, its host and its thread are all one pick away.
-    await page.goto("https://company.test/company/channels");
-    await page.evaluate(() => {
-      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory("mixed");
-    });
-    const ops = nav.locator('[data-entity-kind="agent"]', { hasText: "Ops" });
-    await ops.locator('[data-slot="sidebar-agent-host"]').waitFor();
-    await openMenu(ops);
-    assert.deepEqual(await items(), [
-      "Open agent", "Open DM", "Mark read", "Rename agent", "Filter by Mac mini", "Copy", "Show in Agents", "Remove from workspace",
-    ]);
-    await shot("agent-menu");
-    await menu.getByRole("menuitem", { name: "Copy" }).hover();
-    const copyMenu = page.locator('[data-context-menu="true"][data-level="1"]');
-    await copyMenu.waitFor();
-    assert.deepEqual(await copyMenu.getByRole("menuitem").allInnerTexts(), ["Link", "Name", "Agent ID", "Thread ID"]);
-    await copyMenu.getByRole("menuitem", { name: "Link" }).click();
-    await page.waitForFunction(async () => (await navigator.clipboard.readText()) === "https://company.test/company/roster?agent=c2222222-2222-4222-8222-222222222222");
-    await openMenu(ops);
-    await menu.getByRole("menuitem", { name: "Copy" }).hover();
-    await copyMenu.waitFor();
-    await copyMenu.getByRole("menuitem", { name: "Thread ID" }).click();
-    await page.waitForFunction(async () => (await navigator.clipboard.readText()) === "thr-mac-mini-ops");
-    await openMenu(ops);
-    await menu.getByRole("menuitem", { name: "Filter by Mac mini" }).click();
-    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor();
-    assert.equal(await nav.locator('[data-slot="agents-people-filter-count"]').innerText(), "2");
-
-    await ops.hover();
-    await page.locator('[data-agent-card="host"]').waitFor();
-    await shot("agent-hover-card");
-    await page.mouse.move(900, 500);
-
-    await page.evaluate(() => {
-      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory(false);
-    });
-    await page.goto("https://company.test/company/channels");
-    await page.locator('[data-slot="nav-column"]').waitFor();
+    assert.equal((await items())[0], "Open DM");
+    await closeMenu();
+    assert.equal(await nav.locator('[data-entity-kind="agent"], [data-open-agent-dm]').count(), 0);
+    assert.equal((await calls()).some((call) => call[0] === "remove-agent"), false);
   });
 
   await t.test("local seat stage fences scope, viewGeneration, and seat switches while registration is pending and enforces routeThread match", async () => {
@@ -1563,7 +1486,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.36",
+              appVersion: "0.3.37",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1601,7 +1524,8 @@ test("generated stock router renders company pages and discards view state on wo
             }
           });
         },
-        release(input: { reference: string }) {
+        release(input: { reference: string; foregroundOnly?: boolean }) {
+          if (input.foregroundOnly) return Promise.resolve({ ok: true, data: undefined });
           releasedRefs.push(input.reference);
           return Promise.resolve({ ok: true, data: undefined });
         },
@@ -1619,8 +1543,8 @@ test("generated stock router renders company pages and discards view state on wo
     });
 
     try {
-    const builderRow = nav.locator('[data-entity-kind="agent"]', { hasText: "Builder" });
-    const opsRow = nav.locator('[data-entity-kind="agent"]', { hasText: "Ops" });
+    const builderRow = nav.locator('[data-pending-thread]', { hasText: "Builder" });
+    const opsRow = nav.locator('[data-pending-thread]', { hasText: "Ops" });
     await builderRow.locator('[data-slot="sidebar-agent-host"]').waitFor();
     await opsRow.locator('[data-slot="sidebar-agent-host"]').waitFor();
     // Wait for useLocalSeatThreads async read to populate local bindings before clicking.
@@ -1647,7 +1571,7 @@ test("generated stock router renders company pages and discards view state on wo
       return state.releasedRefs.includes("ref-gen-stale");
     });
     assert.match(page.url(), /\/company\/channels$/);
-    assert.equal(await nav.locator('[data-entity-kind="agent"][aria-current="page"]').count(), 0);
+    assert.equal(await nav.locator('[data-pending-thread][aria-current="page"]').count(), 0);
     assert.notEqual((await page.locator("[data-stage-title]").innerText()).trim(), "Builder");
 
     // Wait for local bindings to refresh under the bumped viewGeneration.
@@ -1680,7 +1604,7 @@ test("generated stock router renders company pages and discards view state on wo
       return state.releasedRefs.includes("ref-builder-stale");
     });
     assert.match(page.url(), /\/company\/channels$/);
-    assert.equal(await nav.locator('[data-entity-kind="agent"][aria-current="page"]').count(), 0);
+    assert.equal(await nav.locator('[data-pending-thread][aria-current="page"]').count(), 0);
 
     await page.evaluate(() => {
       const state = (window as unknown as {
@@ -1693,7 +1617,7 @@ test("generated stock router renders company pages and discards view state on wo
     });
     await page.waitForURL("**/env-local-ops/thr-mac-mini-ops");
     await page.waitForFunction(() => {
-      const el = document.querySelector('[data-slot="nav-column"] [data-entity-kind="agent"][aria-current="page"]');
+      const el = document.querySelector('[data-slot="nav-column"] [data-pending-thread][aria-current="page"]');
       return Boolean(el?.textContent?.includes("Ops"));
     });
 
@@ -1705,45 +1629,49 @@ test("generated stock router renders company pages and discards view state on wo
       (window as unknown as { navigateTo: (path: string) => void }).navigateTo("/env-local-ops/thr-unrelated-thread");
     });
     await page.waitForURL("**/company/channels");
-    assert.equal(await nav.locator('[data-entity-kind="agent"][aria-current="page"]').count(), 0);
+    assert.equal(await nav.locator('[data-pending-thread][aria-current="page"]').count(), 0);
     assert.notEqual((await page.locator("[data-stage-title]").innerText()).trim(), "Ops");
 
-    // 4. Re-open Ops (reuses parked live registration), test staged mismatched routeThread,
-    //    then re-open Ops and switch account on the same workspace -> releases and hides Ops.
-    await opsRow.click();
+    // 4. Returning to a channel demotes the live registration. Re-opening the
+    // same thread needs a fresh foreground grant on the existing subscription.
+    const promoteOps = async (count: number) => {
+      await opsRow.click();
+      await page.waitForFunction((count) => {
+        const state = (window as unknown as { __csStockStageTest: { pendingRegisters: unknown[] } }).__csStockStageTest;
+        return state.pendingRegisters.length === count;
+      }, count);
+      await page.evaluate((count) => {
+        const state = (window as unknown as {
+          __csStockStageTest: { pendingRegisters: Array<{ threadId: string; resolve: (v: unknown) => void }>; releasedRefs: string[] };
+        }).__csStockStageTest;
+        const entry = state.pendingRegisters[count - 1]!;
+        if (entry.threadId !== "thr-mac-mini-ops" || state.releasedRefs.includes("ref-ops-live")) {
+          throw new Error("Ops must reuse its own live sidebar subscription");
+        }
+        entry.resolve({ ok: true, data: { reference: "ref-ops-live", environmentId: "env-local-ops" } });
+      }, count);
+    };
+    await promoteOps(4);
     await page.waitForURL("**/env-local-ops/thr-mac-mini-ops");
     await page.evaluate(() => {
       (window as unknown as { navigateTo: (path: string) => void }).navigateTo("/env-local-ops/thr-unrelated-thread-2");
     });
     await page.waitForURL("**/company/channels");
-    assert.equal(await nav.locator('[data-entity-kind="agent"][aria-current="page"]').count(), 0);
+    assert.equal(await nav.locator('[data-pending-thread][aria-current="page"]').count(), 0);
     assert.notEqual((await page.locator("[data-stage-title]").innerText()).trim(), "Ops");
 
     await nav.getByRole("button", { name: /^general\b/ }).click();
-    await opsRow.click();
-    await page.waitForFunction(() => {
-      const state = (window as unknown as { __csStockStageTest: { pendingRegisters: unknown[] } }).__csStockStageTest;
-      return state.pendingRegisters.length === 4;
-    });
-    await page.evaluate(() => {
-      const state = (window as unknown as {
-        __csStockStageTest: { pendingRegisters: Array<{ resolve: (v: unknown) => void }> };
-      }).__csStockStageTest;
-      state.pendingRegisters[3]!.resolve({
-        ok: true,
-        data: { reference: "ref-ops-live-2", environmentId: "env-local-ops-2" },
-      });
-    });
-    await page.waitForURL("**/env-local-ops-2/thr-mac-mini-ops");
+    await promoteOps(5);
+    await page.waitForURL("**/env-local-ops/thr-mac-mini-ops");
     await page.evaluate(() => {
       (window as unknown as { switchFixtureAccountSameWorkspace: () => void }).switchFixtureAccountSameWorkspace();
     });
     await page.waitForURL("**/company/channels");
     await page.waitForFunction(() => {
       const state = (window as unknown as { __csStockStageTest: { releasedRefs: string[] } }).__csStockStageTest;
-      return state.releasedRefs.includes("ref-ops-live-2");
+      return state.releasedRefs.includes("ref-ops-live");
     });
-    assert.equal(await nav.locator('[data-entity-kind="agent"][aria-current="page"]').count(), 0);
+    assert.equal(await nav.locator('[data-pending-thread][aria-current="page"]').count(), 0);
     assert.notEqual((await page.locator("[data-stage-title]").innerText()).trim(), "Ops");
     } finally {
       // Clean up local stock fixture and restore seed state without masking test failures.
@@ -1762,20 +1690,9 @@ test("generated stock router renders company pages and discards view state on wo
     }
   });
 
-  await t.test("Agents and People add controls and Roster Add agent CTA open clean dialogs", async () => {
+  await t.test("web offers human invitations and never offers external-only agent setup", async () => {
     const nav = page.locator('[data-slot="nav-column"]');
-    const addBtn = nav.getByRole("button", { name: "Add agent", exact: true });
-    await addBtn.click();
-    await page.getByRole("menuitem", { name: "New agent" }).waitFor();
-    await page.getByRole("menuitem", { name: "Add existing agent" }).waitFor();
-    assert.equal(await page.getByRole("menuitem", { name: "Invite a person" }).count(), 0);
-
-    await page.getByRole("menuitem", { name: "Add existing agent" }).click();
-    const existingDialog = page.getByRole("dialog", { name: "Add existing agent" });
-    await existingDialog.waitFor();
-    await page.keyboard.press("Escape");
-    await existingDialog.waitFor({ state: "hidden" });
-
+    assert.equal(await nav.getByRole("button", { name: "Add agent", exact: true }).count(), 0);
     await nav.getByRole("button", { name: "Invite a person", exact: true }).click();
     const inviteDialog = page.locator('[data-slot="invite-person-dialog"]');
     await inviteDialog.waitFor();
@@ -1784,13 +1701,9 @@ test("generated stock router renders company pages and discards view state on wo
 
     await nav.getByRole("button", { name: "Agents", exact: true }).click();
     await page.waitForURL("**/company/roster");
-    const rosterAddBtn = page.locator('[data-slot="agents-add-button"]');
-    await rosterAddBtn.waitFor();
-    await rosterAddBtn.click();
-    const addAgentDialog = page.getByRole("dialog", { name: "Add an agent" });
-    await addAgentDialog.waitFor();
-    await page.keyboard.press("Escape");
-    await addAgentDialog.waitFor({ state: "hidden" });
+    await page.locator('[data-slot="agents"]').waitFor();
+    assert.equal(await page.locator('[data-slot="agents-add-button"]').count(), 0);
+    assert.doesNotMatch(await nav.innerText(), /Add existing agent|Connect external/);
   });
 
   await page.locator('[data-slot="nav-column"]').getByRole("button", { name: "Settings", exact: true }).click();
@@ -1824,7 +1737,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.36",
+            appVersion: "0.3.37",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,

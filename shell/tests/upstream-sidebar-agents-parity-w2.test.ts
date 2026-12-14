@@ -41,24 +41,25 @@ test("stock-sidebar-bridge binds thread refs with opening scope and rejects stal
   assert.equal(consumed?.scopeKey, "login-1::ws-1::1");
   assert.equal(consumeLastReadThreadRef(), null, "consuming clears the pending ref");
 
-  const items = [{ id: "cs-open-dm", label: "Open DM" }] as const;
+  const items = [{ id: "cs-copy-agent-link", label: "Agent link" }] as const;
   attachThreadMenuRef(items, consumed!);
   assert.deepEqual(lookupThreadMenuRef(items)?.ref, ref);
   assert.equal(lookupThreadMenuRef(items)?.scopeKey, "login-1::ws-1::1");
   assert.equal(lookupThreadMenuRef([]), null);
 
-  assert.equal(isCommonSwarmThreadActionId("cs-open-dm"), true);
+  assert.equal(isCommonSwarmThreadActionId("cs-copy-agent-link"), true);
   assert.equal(isCommonSwarmThreadActionId("cs-agent-settings"), true);
   assert.equal(isCommonSwarmThreadActionId("cs-remove-agent"), true);
   assert.equal(isCommonSwarmThreadActionId("delete"), false);
+  assert.equal(isCommonSwarmThreadActionId("cs-open-dm"), false);
 
-  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-open-dm", ref, scopeV1), true);
+  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-copy-agent-link", ref, scopeV1), true);
   assert.equal(dispatchCommonSwarmThreadMenuAction("cs-agent-settings", ref, scopeV1), true);
   assert.equal(dispatchCommonSwarmThreadMenuAction("cs-remove-agent", ref, scopeV1), true);
-  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-open-dm", null, scopeV1), false);
-  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-open-dm", ref, null), false);
+  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-copy-agent-link", null, scopeV1), false);
+  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-copy-agent-link", ref, null), false);
   assert.deepEqual(dispatched, [
-    { action: "cs-open-dm", threadId: "thr-1", scopeKey: "login-1::ws-1::1" },
+    { action: "cs-copy-agent-link", threadId: "thr-1", scopeKey: "login-1::ws-1::1" },
     { action: "cs-agent-settings", threadId: "thr-1", scopeKey: "login-1::ws-1::1" },
     { action: "cs-remove-agent", threadId: "thr-1", scopeKey: "login-1::ws-1::1" },
   ]);
@@ -70,12 +71,12 @@ test("stock-sidebar-bridge binds thread refs with opening scope and rejects stal
   const unregisterV2 = registerCommonSwarmThreadMenuHandler((action, threadRef, openingScopeKey) => {
     dispatchedV2.push({ action, threadId: String(threadRef.threadId), scopeKey: openingScopeKey });
   }, "login-1::ws-1::2");
-  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-open-dm", ref, scopeV1), false);
+  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-copy-agent-link", ref, scopeV1), false);
   assert.equal(dispatchCommonSwarmThreadMenuAction("cs-remove-agent", ref, scopeV1), false);
   assert.equal(dispatchCommonSwarmThreadMenuAction("cs-agent-settings", ref, scopeV1), false);
   assert.deepEqual(dispatchedV2, [], "Stale v1 menu scope must never dispatch into v2 handler");
   unregisterV2();
-  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-open-dm", ref, captureCurrentThreadMenuScope()), false);
+  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-copy-agent-link", ref, captureCurrentThreadMenuScope()), false);
 
   let newAgentCalls = 0;
   const unregisterNewAgent = registerCommonSwarmNewAgentHandler(() => {
@@ -341,7 +342,6 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
         attachedRef: attachedBinding?.ref ?? null,
         attachedScopeKey: attachedBinding?.scopeKey ?? null,
         requiresOperate: {
-          openDm: api.threadActionRequiresOperate("cs-open-dm"),
           agentSettings: api.threadActionRequiresOperate("cs-agent-settings"),
           removeAgent: api.threadActionRequiresOperate("cs-remove-agent"),
           pin: api.threadActionRequiresOperate("pin"),
@@ -354,14 +354,13 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     for (const dropped of ["regenerate-title", "move-workspace", "project-settings", "delete"]) {
       assert.equal(result.menuIds.includes(dropped), false, `expected ${dropped} to be dropped`);
     }
-    assert.deepEqual(result.menuIds.slice(-3), ["cs-open-dm", "cs-agent-settings", "cs-remove-agent"]);
-    assert.deepEqual(result.menuLabels.slice(-3), ["Open DM", "Agent settings", "Remove from workspace"]);
+    assert.deepEqual(result.menuIds.slice(-2), ["cs-agent-settings", "cs-remove-agent"]);
+    assert.deepEqual(result.menuLabels.slice(-2), ["Agent settings", "Remove from workspace"]);
     assert.equal(result.removeDestructive, true);
     assert.deepEqual(result.attachedRef, { environmentId: "env-pin", threadId: "thr-pin" });
     assert.equal(typeof result.attachedScopeKey, "string");
     assert.ok((result.attachedScopeKey ?? "").length > 0, "Menu ref binding must capture non-empty opening scopeKey");
     assert.deepEqual(result.requiresOperate, {
-      openDm: false,
       agentSettings: false,
       removeAgent: false,
       pin: true,
@@ -513,6 +512,8 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
       threadStop: true,
       threadPinning: true,
       threadPinReorder: true,
+      pullRequests: true,
+      issues: true,
       threadActiveReorder: true,
       threadAutoSettleOptOut: true,
       threadSettlement: true,
@@ -722,7 +723,8 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
       register(input: { seatId?: string; threadId?: string; foreground?: boolean; scope?: string }) {
         const threadId = input.threadId ?? "thr-mac-mini-builder";
         const spec = seatSpecs.get(threadId) ?? seatSpecs.get("thr-mac-mini-builder")!;
-        const reference = `ref-${nextRefSeq++}-${spec.envId}`;
+        // Desktop returns the admitted reference on promotion, retaining its socket.
+        const reference = [...refToSpec].find(([, value]) => value === spec)?.[0] ?? `ref-${nextRefSeq++}-${spec.envId}`;
         refToSpec.set(reference, spec);
         registers.push({
           seatId: input.seatId ?? "host",
@@ -736,7 +738,8 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
           data: { reference, environmentId: spec.envId },
         });
       },
-      release(input: { reference: string }) {
+      release(input: { reference: string; foregroundOnly?: boolean }) {
+        if (input.foregroundOnly) return Promise.resolve({ ok: true, data: undefined });
         releasedRefs.push(input.reference);
         refToSpec.delete(input.reference);
         return Promise.resolve({ ok: true, data: undefined });
@@ -938,22 +941,25 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
         sections.find((section) => section.querySelector("h2")?.textContent?.trim() === "Channels") ?? null;
       const agentsHeader = document.querySelector("[data-sidebar-agents-section-header]");
       const threadItem = document.querySelector('[data-thread-item$=":thr-mac-mini-builder"]');
-      const cloudAgents = document.querySelector('[data-slot="nav-cloud-agents"]');
+      const agentList = threadItem?.closest("ul");
+      const threads = [...document.querySelectorAll("[data-thread-item]")];
+      const settled = document.querySelector('[data-testid="sidebar-settled-header"]');
       const people =
         sections.find((section) => section.querySelector("h2")?.textContent?.trim() === "People") ?? null;
       const inOrder =
-        Boolean(content && destinations && channels && agentsHeader && threadItem && cloudAgents && people) &&
+        Boolean(content && destinations && channels && agentsHeader && threadItem && agentList && settled && people) &&
         Boolean(content!.contains(destinations)) &&
         Boolean(content!.contains(channels)) &&
         Boolean(content!.contains(agentsHeader)) &&
         Boolean(content!.contains(threadItem)) &&
-        Boolean(content!.contains(cloudAgents)) &&
+        !document.querySelector('[data-slot="nav-cloud-agents"]') &&
+        !document.querySelector('[data-slot="nav-column"] [data-entity-kind="agent"], [data-seat-row]') &&
+        threads.every((row) => row.closest("ul") === agentList) &&
         Boolean(content!.contains(people)) &&
         Boolean(destinations!.compareDocumentPosition(channels!) & Node.DOCUMENT_POSITION_FOLLOWING) &&
         Boolean(channels!.compareDocumentPosition(agentsHeader!) & Node.DOCUMENT_POSITION_FOLLOWING) &&
         Boolean(agentsHeader!.compareDocumentPosition(threadItem!) & Node.DOCUMENT_POSITION_FOLLOWING) &&
-        Boolean(threadItem!.compareDocumentPosition(cloudAgents!) & Node.DOCUMENT_POSITION_FOLLOWING) &&
-        Boolean(cloudAgents!.compareDocumentPosition(people!) & Node.DOCUMENT_POSITION_FOLLOWING);
+        Boolean(agentList!.compareDocumentPosition(people!) & Node.DOCUMENT_POSITION_FOLLOWING);
       const machineRows = document.querySelectorAll('[data-entity-kind="host"]').length;
       return {
         unifiedPresent: Boolean(content),
@@ -973,7 +979,7 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
 
   await t.test("upstream shelves, status pills, provider icons, legacy capability gate, and zero duplicate agent rows", async () => {
     // Wait for both Builder and Ops snapshots + server configs to finish partitioning into
-    // 7 active/pinned rows + collapsed Snoozed (1) + collapsed Settled (1) before clicking.
+    // 8 active/pinned rows + collapsed Snoozed (1) + collapsed Settled (1) before clicking.
     const snoozedToggle = nav.locator('[data-testid="sidebar-snoozed-shelf-toggle"]');
     const settledToggle = nav.locator('[data-testid="sidebar-settled-shelf-toggle"]');
     await snoozedToggle.waitFor();
@@ -986,7 +992,7 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
       const settled = document.querySelector('[data-testid="sidebar-settled-shelf-toggle"]')?.textContent ?? "";
       return (
         Boolean(log?.registers.some((r) => r.threadId === "thr-mac-mini-legacy")) &&
-        document.querySelectorAll("[data-thread-item]").length === 7 &&
+        document.querySelectorAll("[data-thread-item]").length === 8 &&
         snoozed.includes("1") &&
         settled.includes("1")
       );
@@ -1014,9 +1020,6 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     const sidebarAudit = await page.evaluate(() => {
       const textOf = (threadId: string) =>
         document.querySelector(`[data-thread-item$=":${threadId}"]`)?.textContent ?? "";
-      const cloudAgentNames = [
-        ...document.querySelectorAll('[data-slot="nav-cloud-agents"] [data-entity-kind="agent"]'),
-      ].map((el) => el.getAttribute("data-agent-name") ?? el.textContent?.trim() ?? "");
       const upstreamItems = [...document.querySelectorAll("[data-thread-item]")];
       const firstThreadAttr = upstreamItems[0]?.getAttribute("data-thread-item") ?? "";
       const builderHasPinIcon = Boolean(
@@ -1043,13 +1046,7 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
         builderPinnedFirst: firstThreadAttr.endsWith(":thr-mac-mini-builder") && builderHasPinIcon,
         hasSnoozedShelf: navText.includes("Snoozed"),
         hasSettledShelf: navText.includes("Settled"),
-        cloudAgentText: cloudAgentNames.join(" | "),
-        cloudHasBuilder: cloudAgentNames.some((n) => n.includes("Builder")),
-        cloudHasOps: cloudAgentNames.some((n) => n.includes("Ops")),
-        cloudHasLegacy: cloudAgentNames.some((n) => n.includes("Legacy Host")),
-        cloudHasReviewer: cloudAgentNames.some((n) => n.includes("Reviewer")),
-        cloudHasScribe: cloudAgentNames.some((n) => n.includes("Scribe")),
-        cloudHasScout: cloudAgentNames.some((n) => n.includes("Scout")),
+        standaloneAgentCount: document.querySelectorAll('[data-slot="nav-column"] [data-entity-kind="agent"], [data-seat-row]').length,
         upstreamCount: upstreamItems.length,
         providerSvgs: document.querySelectorAll("[data-thread-item] svg").length,
       };
@@ -1069,19 +1066,87 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     assert.match(sidebarAudit.wokeText, /Woke/);
     assert.ok(sidebarAudit.providerSvgs >= 7, "expected provider/status icons on upstream rows");
 
-    // Legacy host without capabilities.threadPinning is pooled over IPC, filtered out of upstream
-    // Sidebar.tsx by wrapped useQuietThreadShells, and stays as a single cloud row.
-    assert.equal(sidebarAudit.legacyWasPooled, true, "Legacy local seat must be pooled");
-    assert.equal(sidebarAudit.legacyInUpstream, false, "Legacy host without threadPinning must be filtered out of upstream sidebar");
-    assert.equal(sidebarAudit.cloudHasLegacy, true, "Legacy host agent stays visible as a cloud row");
+    assert.equal(sidebarAudit.legacyWasPooled, true);
+    assert.equal(sidebarAudit.legacyInUpstream, true, "a real thread does not need pinning to be readable");
+    const legacy = nav.locator('[data-thread-item$=":thr-mac-mini-legacy"]');
+    await legacy.click({ button: "right" });
+    const menu = page.locator('[data-context-menu="true"]').first();
+    await menu.waitFor();
+    assert.doesNotMatch(await menu.innerText(), /\b(Pin|Snooze|Settle)\b/);
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    assert.equal(sidebarAudit.standaloneAgentCount, 0);
+    assert.doesNotMatch(await nav.innerText(), /Reviewer|Scribe|Hosted MCP|External/);
+    assert.match(sidebarAudit.builderText, /Mac mini/);
+    assert.match(sidebarAudit.opsText, /Mac mini/);
+  });
 
-    // Deduplication invariant: Builder & Ops are upstream thread rows, NEVER cloud rows.
-    assert.equal(sidebarAudit.cloudHasBuilder, false, "Builder must not duplicate as a cloud row");
-    assert.equal(sidebarAudit.cloudHasOps, false, "Ops must not duplicate as a cloud row");
-    // Cloud-only agents (MCP, external, unpaired) stay as cloud rows.
-    assert.equal(sidebarAudit.cloudHasReviewer, true, "MCP agent Reviewer stays as cloud row");
-    assert.equal(sidebarAudit.cloudHasScribe, true, "External agent Scribe stays as cloud row");
-    assert.equal(sidebarAudit.cloudHasScout, true, "Unpaired host agent Scout stays as cloud row");
+  await t.test("search and creation use only real threads, with no second DM or external agent actions", async () => {
+    const search = nav.getByRole("combobox", { name: "Filter agents" });
+    try {
+      await search.fill("Reviewer");
+      await nav.locator("[data-thread-item]").first().waitFor({ state: "detached" });
+      assert.equal(await nav.getByRole("option", { name: /Reviewer/ }).count(), 0);
+      await search.fill("Builder");
+      await nav.getByRole("listbox").getByRole("option", { name: /Builder/ }).waitFor({ timeout: 3000 });
+    } finally {
+      await search.press("Escape");
+    }
+    await nav.locator('[data-thread-item$=":thr-mac-mini-builder"]').waitFor();
+    assert.equal(await nav.locator('[data-agents-people-filter-trigger], [data-agents-people-add]').count(), 0);
+    assert.equal(await nav.getByRole("button", { name: "New agent", exact: true }).count(), 1);
+  });
+
+  await t.test("the one plus button opens native creation directly and cancel leaves every thread in place", async () => {
+    const existing = await nav.locator("[data-thread-item]").count();
+    await nav.getByRole("button", { name: "New agent", exact: true }).click();
+    const dialog = page.locator("[data-new-agent]");
+    await dialog.waitFor({ timeout: 5000 });
+    assert.doesNotMatch(await dialog.innerText(), /connect external|join code|invite an agent|existing agent/i);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await nav.locator("[data-thread-item]").count(), existing);
+  });
+
+  await t.test("switching agents and channels preserves mounted rows, shelf state and warmed subscriptions", async () => {
+    const builder = nav.locator('[data-thread-item$=":thr-mac-mini-builder"]');
+    const ops = nav.locator('[data-thread-item$=":thr-mac-mini-ops"]');
+    const channel = nav.locator('[data-channel-id="ch-launch"]');
+    const people = nav.locator('[data-slot="nav-section"]').filter({ has: page.getByRole("heading", { name: "People" }) });
+    await nav.locator('[data-nav-destination="pull-requests"]').waitFor();
+    await nav.locator('[data-nav-destination="issues"]').waitFor();
+    await page.waitForTimeout(550);
+    const tracked = await Promise.all([builder, ops, channel, people].map((row) => row.elementHandle()));
+    const snapshot = () => page.evaluate(() => {
+      const log = (window as unknown as {
+        __w2StockLog: { releasedRefs: string[]; wsCalls: string[] };
+      }).__w2StockLog;
+      const top = document.querySelector('[data-channel-id="ch-launch"]')!.getBoundingClientRect().top;
+      const viewport = document.querySelector('[data-slot="nav-column"] [data-slot="scroll-area-viewport"]')!;
+      return {
+        contents: [...document.querySelectorAll("[data-thread-item], [data-seat-row]")].map(
+          (row) => row.getAttribute("data-thread-item") ?? row.getAttribute("data-seat-row")),
+        channelOffset: Math.round(top + viewport.scrollTop),
+        expanded: [...document.querySelectorAll('[data-testid$="-shelf-toggle"][aria-expanded="true"]')].map(
+          (row) => row.getAttribute("data-testid")),
+        released: log.releasedRefs.length,
+        subscribed: log.wsCalls.filter((frame) => frame.includes("orchestration.subscribeShell")).length,
+      };
+    });
+    const before = await snapshot();
+    assert.ok(before.expanded.includes("sidebar-settled-shelf-toggle"));
+    assert.ok(before.expanded.includes("sidebar-snoozed-shelf-toggle"));
+    for (const [target, url] of [
+      [builder, "**/env-local-builder/thr-mac-mini-builder"],
+      [ops, "**/env-local-ops/thr-mac-mini-ops"],
+      [channel, "**/company/channels"],
+    ] as const) {
+      await target.click();
+      await page.waitForURL(url);
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(await snapshot(), before);
+      for (const node of tracked) assert.equal(await node!.evaluate((el) => el.isConnected), true);
+    }
   });
 
   await t.test("SidebarProviderUpdatePill mounts and renders in SidebarChromeFooter on primary environment", async () => {
@@ -1101,7 +1166,7 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     });
     await captureThemes("w2-sidebar-full");
 
-    // Scroll down in the single scroll container to capture Snoozed, Settled, Cloud-only agents, and People.
+    // Scroll down in the single scroll container to capture the end of Agents and the start of People.
     await page.evaluate(() => {
       const vp = document.querySelector('[data-slot="nav-column"] [data-slot="scroll-area-viewport"]');
       if (vp) vp.scrollTop = vp.scrollHeight;
@@ -1258,34 +1323,34 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
         `expected ${dropped} to be absent from thread context menu (got: ${labels.join(", ")})`,
       );
     }
-    assert.equal(labels.some((label) => label.includes("Open DM")), true);
+    assert.equal(labels.some((label) => label.includes("Open DM")), false);
     assert.equal(labels.some((label) => label.includes("Agent settings")), true);
     assert.equal(labels.some((label) => label.includes("Remove from workspace")), true);
 
     await captureThemes("w2-sidebar-context-menu");
 
-    // 1. Open DM -> navigates to Builder's DM view.
-    await menu.getByRole("menuitem", { name: "Open DM" }).click();
-    await page.waitForURL("**/company/dms");
-    await page.locator('[data-slot="chat"]').waitFor();
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
 
     const reads = () => page.evaluate(() => (window as unknown as { fixtureMenuCalls: unknown[][] })
       .fixtureMenuCalls.filter(([action]) => action === "read-channel-members").length);
     const beforeRoster = await reads();
-    // 2. Agent settings -> navigates to /company/roster.
+    // Settings and the shareable link both land on this agent.
     await builderRow.click({ button: "right" });
     await menu.waitFor();
     await menu.getByRole("menuitem", { name: "Agent settings" }).click();
-    await page.waitForURL("**/company/roster");
+    await page.waitForURL((url) => url.pathname === "/company/roster" &&
+      url.searchParams.get("agent") === "c1111111-1111-4111-8111-111111111111");
 
     const builder = page.locator('[data-slot="agent-row"]').filter({ has: page.getByRole("button", { name: /^Builder · Mac mini/ }) });
     await builder.getByText("#launch-plan · Lead").waitFor();
+    assert.doesNotMatch(await page.locator('[data-slot="agents"]').innerText(), /Reviewer|Scribe/);
     await builder.getByText("#hiring").waitFor();
     await builder.getByText("Mac mini · Online").waitFor();
     assert.equal(await reads(), beforeRoster, "Opening the roster never loads one membership list per channel");
     assert.doesNotMatch(await builder.innerText(), /thr-mac-mini|Verifying unified sidebar|ed25519|env-local/);
 
-    // 3. Remove from workspace -> opens Remove Builder confirmation dialog.
+    // Remove from workspace -> opens Remove Builder confirmation dialog.
     await builderRow.click({ button: "right" });
     await menu.waitFor();
     await menu.getByRole("menuitem", { name: "Remove from workspace" }).click();

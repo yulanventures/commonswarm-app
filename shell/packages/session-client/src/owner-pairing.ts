@@ -96,6 +96,7 @@ export interface FetchOwnerControlKeysParams {
   readonly getAccessToken: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly cryptoProvider?: SessionCryptoProvider;
+  readonly pqProvider?: PqCryptoProvider;
   readonly signal?: AbortSignal;
 }
 
@@ -135,6 +136,7 @@ export interface RegisterClientControlKeyParams {
   ) => Promise<GeneratedOwnerControlKey>;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly cryptoProvider?: SessionCryptoProvider;
+  readonly pqProvider?: PqCryptoProvider;
   readonly nowMs?: () => number;
   readonly signal?: AbortSignal;
 }
@@ -269,6 +271,7 @@ export const HARDENED_HOST_STATUS_COMMAND = `${HARDENED_HOST_CLI} host status ${
 export async function parseOwnerControlKeyRow(
   raw: unknown,
   cryptoProvider: SessionCryptoProvider = webCryptoSessionProvider,
+  pqProvider: PqCryptoProvider = webCryptoPqProvider,
 ): Promise<CloudOwnerControlKeyDescriptor | null> {
   if (!isRecord(raw)) return null;
   const keyId = typeof raw.key_id === "string" && UUID_RE.test(raw.key_id) ? raw.key_id.toLowerCase() : null;
@@ -347,12 +350,16 @@ export async function parseOwnerControlKeyRow(
     }
     let hybridDerived: { readonly fingerprintSha384: string; readonly sasFingerprint: string };
     try {
-      hybridDerived = await pqComputeHybridKeyFingerprint({
-        role: "owner",
-        suite: "ecdsa-p256+ml-dsa-65",
-        classicalPublicKey: pubBytes,
-        mlDsa65PublicKey: mlDsaBytes,
-      });
+      // Hermes provides SHA-384 through the native PQ provider, outside crypto.subtle.
+      hybridDerived = await pqComputeHybridKeyFingerprint(
+        {
+          role: "owner",
+          suite: "ecdsa-p256+ml-dsa-65",
+          classicalPublicKey: pubBytes,
+          mlDsa65PublicKey: mlDsaBytes,
+        },
+        pqProvider,
+      );
     } catch {
       return null;
     }
@@ -697,7 +704,9 @@ export async function fetchOwnerControlKeysResult(
 
   const normalizedOwner = pinned.userId.toLowerCase();
   const rawKeys = Array.isArray(payload.keys) ? payload.keys : [];
-  const parsedKeys = await Promise.all(rawKeys.map((row) => parseOwnerControlKeyRow(row, cryptoProvider)));
+  const parsedKeys = await Promise.all(
+    rawKeys.map((row) => parseOwnerControlKeyRow(row, cryptoProvider, params.pqProvider)),
+  );
 
   if (!pinned.isCurrent(expectedWorkspaceId)) {
     return { kind: "stale_context" };
@@ -775,7 +784,7 @@ export async function registerClientControlKey(
       fingerprint_sha256: record.metadata.fingerprintSha256,
     });
     assertPinnedCurrent(pinned, expectedWorkspaceId);
-    const parsed = await parseOwnerControlKeyRow(body.key, cryptoProvider);
+    const parsed = await parseOwnerControlKeyRow(body.key, cryptoProvider, params.pqProvider);
     assertPinnedCurrent(pinned, expectedWorkspaceId);
     if (
       !parsed ||

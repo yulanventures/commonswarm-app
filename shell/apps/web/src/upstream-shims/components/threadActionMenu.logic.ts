@@ -63,14 +63,9 @@ export function buildThreadActionMenuItems(
     ...baseItems,
     ...(threadBinding?.channels ? [threadBinding.channels.item] : []),
     {
-      id: "cs-open-dm",
-      label: "Open DM",
-      icon: "message-square",
-      separatorBefore: true,
-    },
-    {
       id: "cs-agent-settings",
       label: "Agent settings",
+      separatorBefore: true,
       icon: "settings",
     },
     {

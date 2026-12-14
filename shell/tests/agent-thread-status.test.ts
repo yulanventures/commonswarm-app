@@ -15,11 +15,9 @@ import {
   agentThreadUnavailableIndicator,
   agentThreadWorkStateFromEngineLabel,
   resolveAgentProviderKind,
-  resolveSidebarDirectMessages,
   type AgentProviderKind,
   type AgentThreadWorkState,
 } from "../packages/runtime/src/index.ts";
-import type { AgentSeatRecord } from "../packages/contracts/src/index.ts";
 
 test("the engine's status wording maps to one work state each, whatever its case", () => {
   const cases: ReadonlyArray<readonly [string, AgentThreadWorkState]> = [
@@ -170,44 +168,4 @@ test("every provider has a display name", () => {
   for (const label of labels) assert.ok(label.trim().length > 0);
   assert.equal(agentProviderLabel("claudeAgent"), "Claude");
   assert.equal(agentProviderLabel("codex"), "Codex");
-});
-
-test("an agent row takes its provider from the roster model unless a live thread already named one", () => {
-  const seat = (principalId: string, name: string, model: string | null): AgentSeatRecord => ({
-    principalId,
-    name,
-    ownerUserId: "user-owner",
-    model,
-    transport: "hosted_mcp",
-    turnOnly: false,
-  });
-  const result = resolveSidebarDirectMessages({
-    conversations: [],
-    roster: [
-      seat("a-claude", "Claude Agent", "claude-fable-5-2"),
-      seat("a-gpt", "GPT Agent", "gpt-5.4"),
-      seat("a-unknown", "Unknown Agent", "llama-4"),
-      seat("a-none", "No Model Agent", null),
-      seat("a-live", "Live Agent", "claude-fable-5-2"),
-    ],
-    members: [],
-    viewerUserId: "user-owner",
-    agentDetailFor: (principalId) =>
-      principalId === "a-live"
-        ? { agentKind: "thread", modelLabel: "GPT 5.4", providerKind: "codex", providerLabel: "Work Codex" }
-        : null,
-  });
-  const detailOf = (principalId: string) =>
-    [...result.unread, ...result.other].find((item) => item.principalId === principalId)?.agentDetail;
-
-  assert.equal(detailOf("a-claude")?.providerKind, "claudeAgent");
-  assert.equal(detailOf("a-claude")?.providerLabel, "Claude");
-  assert.equal(detailOf("a-gpt")?.providerKind, "codex");
-  // No provider is invented for a model this build does not know, or for no model at all.
-  assert.equal(detailOf("a-unknown")?.providerKind, undefined);
-  assert.equal(detailOf("a-unknown")?.providerLabel, undefined);
-  assert.equal(detailOf("a-none")?.providerKind, undefined);
-  // The live thread's provider is the truth; the roster model does not overrule it.
-  assert.equal(detailOf("a-live")?.providerKind, "codex");
-  assert.equal(detailOf("a-live")?.providerLabel, "Work Codex");
 });

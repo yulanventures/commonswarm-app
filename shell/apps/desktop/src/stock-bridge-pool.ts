@@ -601,7 +601,9 @@ export class StockBridgePool {
     }
   }
 
-  async register(event: StockCaller, raw: unknown): Promise<{ reference: string; environmentId: string; previewKey?: string }> {
+  async register(event: StockCaller, raw: unknown): Promise<{
+    reference: string; environmentId: string; previewKey?: string; channelWakeOnly?: true;
+  }> {
     this.assertSender(event);
     const input = stockRecord(raw);
     if (!input) return reject();
@@ -759,13 +761,13 @@ export class StockBridgePool {
 
       // Fence foreground claim with pool-wide monotonic foregroundSeq so an earlier overlapping
       // promotion A can never steal foreground back after B has been requested.
-      if (foreground && requestedForegroundSeq === this.foregroundSeq) {
-        this.setForegroundSlot(slotKey);
+      if (foreground && slot.activatingForeground && requestedForegroundSeq === this.foregroundSeq) {
+        this.setForegroundSlot(slot.admittedScope?.channelWakeOnly ? null : slotKey);
       }
       slot.activatingForeground = false;
       slot.lastUsedAt = this.now();
       slot.lastUsedSeq = ++this.touchSeq;
-      return registered;
+      return slot.admittedScope?.channelWakeOnly ? { ...registered, channelWakeOnly: true } : registered;
     } catch {
       slot.resolvedScopeByAttempt.delete(attempt);
       if (slot.attemptSeq === attempt) {
@@ -793,6 +795,20 @@ export class StockBridgePool {
 
   release(event: StockCaller, raw: unknown): void {
     const slot = this.resolveSlotByReference(event, raw);
+    const input = stockRecord(raw);
+    if (input && "foregroundOnly" in input) {
+      if (input.foregroundOnly !== true || Object.keys(input).length !== 2 || slot.kind !== "seat") {
+        return reject();
+      }
+      // The sidebar still owns the admission. End connector access immediately, including
+      // an in-flight promotion of this seat, without cancelling a newer seat's claim.
+      if (this.foregroundKey === slot.key) {
+        this.foregroundSeq += 1;
+        this.setForegroundSlot(null);
+      }
+      slot.activatingForeground = false;
+      return;
+    }
     slot.bridge.release(event, raw);
     this.detachSlot(slot);
   }

@@ -189,6 +189,8 @@ export interface AgentSeatRecord {
   readonly name: string;
   readonly ownerUserId: string;
   readonly turnOnly?: boolean;
+  /** May be addressed as a thread in this workspace. Grants no private thread access. */
+  readonly isThreadAgent?: boolean;
   readonly transport: "local" | "hosted_mcp";
   readonly model: string | null;
 }

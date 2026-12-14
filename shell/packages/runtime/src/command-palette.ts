@@ -4,7 +4,7 @@
  */
 import type {
   ActiveFeedTarget,
-  AgentSeatRecord,
+  WorkspaceMemberRecord,
   ChannelRecord,
   ConversationRecord,
   ShellWorkspaceSection,
@@ -13,11 +13,13 @@ import type {
   WorkspaceSummary,
 } from "../../contracts/src/index.ts";
 
+import { resolveSidebarDirectMessages } from "./sidebar-direct-messages.js";
+
 export type PaletteGroupKind =
   | "channels"
   | "conversations"
   | "workspaces"
-  | "agents"
+  | "people"
   | "files"
   | "todos"
   | "sections";
@@ -26,7 +28,7 @@ export type PaletteTarget =
   | { readonly type: "channel"; readonly channelId: string }
   | { readonly type: "conversation"; readonly conversationId: string }
   | { readonly type: "workspace"; readonly workspaceId: string }
-  | { readonly type: "agent"; readonly principalId: string }
+  | { readonly type: "person"; readonly userId: string }
   | { readonly type: "file"; readonly fileId: string }
   | { readonly type: "todo"; readonly todoId: string }
   | { readonly type: "section"; readonly section: ShellWorkspaceSection };
@@ -41,8 +43,6 @@ export interface PaletteItem {
   readonly active?: boolean;
   readonly unreadCount?: number;
   readonly isPrivate?: boolean;
-  readonly peerAgentId?: string | null;
-  readonly principalId?: string | null;
   /** True for high-signal jump items shown when the search field is empty. */
   readonly defaultVisible: boolean;
 }
@@ -60,7 +60,8 @@ export interface BuildPaletteItemsInput {
   readonly activeFeed: ActiveFeedTarget | null;
   readonly channels: readonly ChannelRecord[];
   readonly conversations: readonly ConversationRecord[];
-  readonly roster: readonly AgentSeatRecord[];
+  readonly members?: readonly WorkspaceMemberRecord[];
+  readonly viewerUserId?: string | null;
   readonly files: readonly WorkspaceFileRecord[];
   readonly todos: readonly TodoItem[];
 }
@@ -70,7 +71,7 @@ export const PALETTE_GROUP_ORDER: readonly PaletteGroupKind[] = Object.freeze([
   "conversations",
   "workspaces",
   "sections",
-  "agents",
+  "people",
   "files",
   "todos",
 ]);
@@ -80,7 +81,7 @@ export const PALETTE_GROUP_LABELS: Readonly<Record<PaletteGroupKind, string>> = 
   conversations: "Direct messages",
   workspaces: "Workspaces",
   sections: "Sections",
-  agents: "Agents",
+  people: "People",
   files: "Files",
   todos: "To-dos",
 });
@@ -131,28 +132,31 @@ export function buildPaletteItems(input: BuildPaletteItemsInput): PaletteItem[] 
     });
   }
 
-  const orderedConversations = [...input.conversations].sort((a, b) => {
-    if ((a.unreadCount > 0) !== (b.unreadCount > 0)) return a.unreadCount > 0 ? -1 : 1;
-    return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
-  });
-
-  for (const conversation of orderedConversations) {
-    const active =
-      input.section === "channels" &&
-      input.activeFeed?.kind === "conversation" &&
-      input.activeFeed.conversationId === conversation.conversationId;
-    items.push({
-      id: `conversation:${conversation.conversationId}`,
-      group: "conversations",
-      label: conversation.title,
-      detail: conversation.kind === "group_dm" ? "Group DM" : null,
-      keywords: [...conversation.participantNames, conversation.kind === "group_dm" ? "group dm" : "dm", "direct message"],
-      target: { type: "conversation", conversationId: conversation.conversationId },
-      active,
-      unreadCount: conversation.unreadCount,
-      peerAgentId: conversation.peerAgentId ?? null,
-      defaultVisible: true,
-    });
+  // The stock palette indexes native threads. Reuse the same human identities as the sidebar.
+  const conversations = new Map(input.conversations.map((row) => [row.conversationId, row]));
+  for (const row of resolveSidebarDirectMessages(input)) {
+    const dm = row.conversationId ? conversations.get(row.conversationId) : null;
+    if (dm) {
+      items.push({
+        id: "conversation:" + dm.conversationId,
+        group: "conversations",
+        label: row.title,
+        detail: dm.kind === "group_dm" ? "Group DM" : null,
+        keywords: [...dm.participantNames, dm.kind === "group_dm" ? "group dm" : "person", "dm", "direct message"],
+        target: { type: "conversation", conversationId: dm.conversationId },
+        active: input.section === "channels" && input.activeFeed?.kind === "conversation" &&
+          input.activeFeed.conversationId === dm.conversationId,
+        unreadCount: row.unreadCount,
+        defaultVisible: true,
+      });
+    } else if (row.userId) {
+      items.push({
+        id: row.key, group: "people", label: row.title, detail: null,
+        keywords: ["person", "member", "dm"],
+        target: { type: "person", userId: row.userId },
+        defaultVisible: false,
+      });
+    }
   }
 
   if (input.workspaces.length > 1) {
@@ -181,22 +185,6 @@ export function buildPaletteItems(input: BuildPaletteItemsInput): PaletteItem[] 
       target: { type: "section", section: entry.section },
       active: input.section === entry.section,
       defaultVisible: true,
-    });
-  }
-
-  const orderedRoster = [...input.roster].sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
-  );
-  for (const agent of orderedRoster) {
-    items.push({
-      id: `agent:${agent.principalId}`,
-      group: "agents",
-      label: agent.name,
-      detail: agent.model ?? (agent.transport === "hosted_mcp" ? "Hosted" : "Local"),
-      keywords: ["agent", agent.transport, ...(agent.model ? [agent.model] : [])],
-      target: { type: "agent", principalId: agent.principalId },
-      principalId: agent.principalId,
-      defaultVisible: false,
     });
   }
 

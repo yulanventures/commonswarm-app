@@ -1,4 +1,4 @@
-import { mobileInbox, threadDestination } from "../apps/mobile/src/lib/mobile-inbox.ts";
+import { channelAuthorThreads, groupAgentRows, mobileInbox, threadDestination, threadRegistration } from "../apps/mobile/src/lib/mobile-inbox.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -91,7 +91,9 @@ test("owned roster agents retain their order and require a nonblank viewer ID", 
   const roster = [
     { principalId: "first", ownerUserId: " VIEWER " },
     { principalId: "second", ownerUserId: "other" },
-    { principalId: "third", ownerUserId: "viewer" },
+    { principalId: "third", ownerUserId: "viewer", transport: "local", isThreadAgent: true },
+    { principalId: "retired", ownerUserId: "viewer", transport: "local", isThreadAgent: false },
+    { principalId: "external", ownerUserId: "viewer", transport: "hosted_mcp" },
   ];
   const owned = selectOwnedRosterAgents(roster, " Viewer ");
   assert.deepEqual(owned, [roster[0], roster[2]]);
@@ -103,24 +105,27 @@ test("owned roster agents retain their order and require a nonblank viewer ID", 
   }
 });
 
-test("mobile channel agent chips use the owned roster selector", () => {
+test("mobile taps recheck ownership and never create an agent DM", () => {
   const source = readFileSync(
     new URL("../apps/mobile/src/surfaces/MobileChannelsView.tsx", import.meta.url),
     "utf8",
   );
   assert.match(source, /selectOwnedRosterAgents\(/);
-  assert.doesNotMatch(source, /workspaceState\.roster\.map\(/);
+  assert.doesNotMatch(source, /workspaceState\.roster\.map\(|openAgentDirectMessage|resolveForAgent/);
 });
 
-test("one inbox preserves native thread identity, human chat, group messages and external agents", () => {
+test("the inbox has native threads and people only, even before discovery and after a scope change", () => {
   const binding = { principalId: "native", deviceId: "mac", environmentId: "stock-a", threadId: "thread-1" };
   const input = {
     scope: "current", viewerId: "me",
-    status: { scopeKey: "current", threads: [binding], pairingStatesByDeviceId: { mac: "ready" as const } },
+    status: {
+      scopeKey: "current", threads: [binding], pairingStatesByDeviceId: { mac: "ready" as const },
+      devices: [{ deviceId: "mac", label: "Studio Mac" }],
+    },
     registry: [{ id: "stock-a", hostId: "mac", seatId: "native", threadId: "thread-1", presence: "connected" as const }],
     threads: [
       { environmentId: "other", id: "thread-1", title: "Foreign title", updatedAt: "" },
-      { environmentId: "stock-a", id: "thread-1", title: "Original task", updatedAt: "2026-12-13" },
+      { environmentId: "stock-a", id: "thread-1", title: "Original task", updatedAt: "2026-12-13", unread: true },
     ],
     ownedAgents: [
       { principalId: "native", name: "Alex" },
@@ -134,29 +139,83 @@ test("one inbox preserves native thread identity, human chat, group messages and
       { kind: "dm" as const, conversationId: "old", peerAgentId: "NATIVE" },
       { kind: "dm" as const, conversationId: "bot", peerAgentId: "external" },
       { kind: "dm" as const, conversationId: "human", peerUserId: "ALEX" },
-      { kind: "group_dm" as const, conversationId: "group", soleActiveAgentId: "native" },
+      { kind: "group_dm" as const, conversationId: "collapsed", soleActiveAgentId: "native" },
+      { kind: "group_dm" as const, conversationId: "group" },
+      { kind: "dm" as const, conversationId: "self", peerUserId: "ME" },
+      { kind: "dm" as const, conversationId: "orphan" },
     ].map(c => ({ ...c, title: "Alex", participantNames: ["Alex"], lastActivityAt: null, unreadCount: 2 })),
   };
   const result = mobileInbox(input);
-  assert.deepEqual(result.rows.map(row => row.key).sort(), ["agent:new-agent", "dm:bot", "dm:group", "dm:human", "thread:stock-a"]);
+  const author = { kind: "agent" as const, id: "NATIVE", displayName: "Alex" };
+  const signal = { workspaceId: "workspace", channelId: "general", author };
+  const resolve = channelAuthorThreads(result.rows, "workspace");
+  assert.deepEqual(resolve(signal)?.target, { kind: "thread", binding });
+  assert.equal(resolve(signal)?.computer?.label, "Studio Mac");
+  assert.equal(resolve({ ...signal, channelId: null }), null);
+  assert.equal(resolve({ ...signal, workspaceId: "other" }), null);
+  assert.equal(resolve({ ...signal, author: { ...author, kind: "user" } }), null);
+  assert.equal(resolve({ ...signal, author: { ...author, id: "external" } }), null);
+  assert.equal(channelAuthorThreads(result.rows, null)(signal), null);
+  assert.deepEqual(result.rows.map(row => row.key).sort(), ["dm:group", "dm:human", "thread:stock-a"]);
   assert.deepEqual(result.rows[0]?.target, { kind: "thread", binding });
-  assert.equal(result.rows[0]?.detail, "Original task");
-  assert.equal(result.rows[0]?.unreadCount, 2);
+  assert.equal(result.rows[0]?.title, "Original task");
+  assert.deepEqual(result.rows[0]?.computer, { id: "mac", label: "Studio Mac" });
+  const agents = groupAgentRows(result.rows);
+  assert.deepEqual(agents.get("mac")?.rows.map((row) => row.key), ["thread:stock-a"]);
+  assert.equal(agents.size, 1);
+  assert.equal(result.rows[0]?.unreadCount, 1);
+  assert.equal(mobileInbox({ ...input, threads: [] }).rows.find(row => row.agent)?.unreadCount, 0);
   assert.deepEqual(result.contacts.map(row => row.target), [{ kind: "user", userId: "new-person" }]);
-  assert.deepEqual(result.rows.find(row => row.key === "dm:bot")?.target, { kind: "conversation", conversationId: "bot" });
+  assert.deepEqual(result.rows.find(row => row.key === "dm:human")?.target, { kind: "conversation", conversationId: "human" });
   const offline = mobileInbox({ ...input, registry: [] });
   assert.equal(offline.rows.some(row => row.key === "dm:old"), false);
-  assert.equal(offline.rows.find(row => row.key === "thread:stock-a")?.detail, "Reconnect host");
-  for (const scope of [null, "new-login"]) {
-    assert.equal(mobileInbox({ ...input, scope }).rows.some(row => row.target.kind === "thread"), false);
+  assert.equal(offline.rows.find(row => row.key === "thread:stock-a")?.detail, "Connecting");
+  const disconnected = mobileInbox({ ...input, registry: [{ ...input.registry[0]!, presence: "offline" }] });
+  assert.equal(disconnected.rows.find(row => row.key === "thread:stock-a")?.detail, "Offline");
+  const sameLabel = mobileInbox({
+    ...input,
+    status: {
+      ...input.status,
+      devices: [...input.status.devices, { deviceId: "other", label: "Studio Mac" }],
+      threads: [...input.status.threads, { ...binding, environmentId: "stock-b", deviceId: "other" }],
+      pairingStatesByDeviceId: { mac: "ready", other: "identity_changed" },
+    },
+  });
+  const groups = groupAgentRows(sameLabel.rows);
+  assert.equal(channelAuthorThreads(sameLabel.rows, "workspace")(signal), null, "never guess a computer");
+  assert.equal(groups.size, 2);
+  assert.equal(groups.get("other")?.rows[0]?.detail, "Computer identity changed");
+  assert.equal(groups.get("other")?.rows[0]?.unreadCount, 0);
+  for (const restricted of [
+    mobileInbox({ ...input, isChannelOnly: (environmentId) => environmentId === "stock-a" }),
+    mobileInbox({ ...input, status: { ...input.status, threads: [] } }),
+    mobileInbox({ ...input, scope: null }),
+    mobileInbox({ ...input, scope: "new-login" }),
+    mobileInbox({ ...input, ownedAgents: [] }),
+    mobileInbox({ ...input, status: { ...input.status, threads: [{ ...binding, threadId: "" }] } }),
+  ]) {
+    assert.deepEqual(restricted.rows.map((r) => r.key).sort(), ["dm:group", "dm:human"]);
+    assert.equal(groupAgentRows(restricted.rows).size, 0);
+    assert.equal(channelAuthorThreads(restricted.rows, "workspace")(signal), null);
   }
-  assert.equal(mobileInbox({ ...input, ownedAgents: [] }).rows.some(row => row.target.kind === "thread"), false);
+  const emptySelf = {
+    conversationId: "empty", kind: "dm" as const, title: "You",
+    participantNames: [], lastActivityAt: null, unreadCount: 2,
+  };
+  const historical = [emptySelf, { ...emptySelf, kind: "group_dm" as const }, input.conversations[3]!];
+  assert.deepEqual(mobileInbox({ ...input, conversations: historical }).rows.map(r => r.key), ["thread:stock-a"]);
 });
 
 test("a native DM only opens the original thread on the live, current registration", () => {
   const binding = { principalId: "a", deviceId: "mac", environmentId: "stock-v1", threadId: "t" };
   const status = { scopeKey: "s", threads: [binding], pairingStatesByDeviceId: { mac: "ready" as const } };
   const entry = { id: "stock-v1", hostId: "mac", seatId: "a", threadId: "t", presence: "connected" as const };
+  const pending = { ...entry, presence: "connecting" as const };
+  assert.equal(threadRegistration(binding, "s", status, [pending]), pending);
+  assert.equal(threadRegistration(binding, "s", status, [{ ...pending, seatId: "b" }]), null);
+  assert.equal(threadRegistration(binding, "s", status, [{ ...pending, hostId: "b" }]), null);
+  assert.equal(threadRegistration(binding, "s", status, [{ ...pending, id: "stock-v2" }]), null);
+  assert.equal(threadRegistration(binding, "s", { ...status, pairingStatesByDeviceId: { mac: "key_revoked" } }, [pending]), null);
   assert.deepEqual(threadDestination(binding, "s", status, [entry]), { environmentId: "stock-v1", threadId: "t" });
   for (const change of [
     { hostId: "other" }, { seatId: "b" }, { id: "stock-v2" }, { threadId: "another" },

@@ -32,6 +32,10 @@ const API_URL = "https://api.commonswarm.com";
 const CALLBACK_URL = "https://commonswarm.com/app";
 
 const USER_1 = "11111111-1111-4111-8111-111111111111";
+const threadAgent = {
+  principal_id: "e8888888-8888-4888-8888-888888888888", name: "Reviewer", owner_user_id: USER_1,
+  is_thread_agent: true, transport: "local", model: null, turn_only: false, revoked_at: null,
+};
 const USER_2 = "22222222-2222-4222-8222-222222222222";
 const WS_A = "33333333-3333-4333-8333-333333333331";
 const WS_B = "33333333-3333-4333-8333-333333333332";
@@ -208,7 +212,7 @@ function createFakeCloud(options: {
     }
     if (path === "/rest/v1/agent_principals") {
       bump("roster");
-      return json([]);
+      return json(url.searchParams.get("workspace_id")?.includes(WS_A) ? [threadAgent] : []);
     }
     if (path === "/rest/v1/files") {
       bump("files");
@@ -381,7 +385,7 @@ function createFakeCloud(options: {
               revoked_at: null,
             },
           ],
-          agents: [],
+          agents: targetWs === WS_A ? [threadAgent] : [],
         });
       }
       if (resource === "conversations") {
@@ -952,6 +956,10 @@ test("WorkspaceController bootstrapInitialWorkspace uses 1-RTT bootstrap, falls 
   for (const m of persistedMembers) {
     assert.deepEqual(Object.keys(m).sort(), ["revokedAt", "role", "userId"]);
   }
+  const persistedAgents = parsedSwr.roster as Array<Record<string, unknown>>;
+  assert.equal(persistedAgents[0]?.isThreadAgent, true);
+  assert.deepEqual(Object.keys(persistedAgents[0]!).sort(),
+    ["isThreadAgent", "model", "name", "ownerUserId", "principalId", "transport", "turnOnly"]);
   const persistedConversations = parsedSwr.conversations as Array<Record<string, unknown>>;
   assert.equal(persistedConversations.length, 1);
   assert.deepEqual(Object.keys(persistedConversations[0]!).sort(), [
@@ -1010,6 +1018,7 @@ test("WorkspaceController bootstrapInitialWorkspace uses 1-RTT bootstrap, falls 
     }
   });
   const bootPromise = controller2.bootstrapInitialWorkspace({ preferredWorkspaceId: WS_A });
+  assert.equal(controller2.getState().roster[0]?.isThreadAgent, true);
   assert.equal(sawSyncMetadataSwr, true, "Returning restart must restore persisted SWR metadata synchronously");
   assert.equal(sawAnySyncSignalBody, false, "Cold SWR restore must never hydrate persisted free-text message/Brain/waiting bodies");
   unsubSync();
@@ -1020,6 +1029,10 @@ test("WorkspaceController bootstrapInitialWorkspace uses 1-RTT bootstrap, falls 
   const tamperedPayloads: Array<{ readonly label: string; readonly payload: Record<string, unknown> }> = [
     { label: "mismatched userId", payload: { ...parsedSwr, userId: USER_2 } },
     { label: "extra free-text root key", payload: { ...parsedSwr, activeSignals: [{ body: "injected" }] } },
+    { label: "agent thread flag must be a boolean",
+      payload: { ...parsedSwr, roster: [{ ...persistedAgents[0], isThreadAgent: "true" }] } },
+    { label: "agent private thread is not cacheable",
+      payload: { ...parsedSwr, roster: [{ ...persistedAgents[0], threadId: "personal" }] } },
     { label: "legacy v2 schema", payload: { ...parsedSwr, schemaVersion: 2 } },
     {
       label: "extra nested member displayName",
