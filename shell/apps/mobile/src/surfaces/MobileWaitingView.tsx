@@ -210,7 +210,13 @@ export function MobileWaitingView() {
             alignItems: "center",
           }}
         >
-          <Text style={{ color: "#969ba5", fontSize: 14 }}>Nothing waiting</Text>
+          <Text style={{ color: "#969ba5", fontSize: 14 }}>
+            {workspaceState?.waitingAsksFailed || workspaceState?.waitingTodosFailed
+              ? "Could not load waiting items. Tap Refresh."
+              : workspaceState?.waitingAsksLoaded && workspaceState.waitingTodosLoaded
+                ? "Nothing waiting"
+                : "Loading waiting items..."}
+          </Text>
         </View>
       ) : null}
 

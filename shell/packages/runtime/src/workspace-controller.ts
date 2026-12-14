@@ -2478,6 +2478,8 @@ export class WorkspaceController {
   async selectWorkspace(
     workspaceId: string,
     options: {
+      /** Open the channel directory without fetching or selecting a default conversation. */
+      readonly directoryFirst?: boolean;
       readonly preferredFeed?: ActiveFeedTarget | null;
       readonly preferredSection?: ShellWorkspaceSection | null;
     } = {},
@@ -2508,7 +2510,7 @@ export class WorkspaceController {
       Boolean(departingWorkspaceId) &&
       departingWorkspaceId!.toLowerCase() === workspaceId.toLowerCase();
     const cached = isSameWorkspaceReload ? null : this.readWorkspaceSnapshot(pinned, workspaceId);
-    const restoredFeed = cached
+    const restoredFeed = cached && !options.directoryFirst
       ? resolveRestoredFeed(cached.channels, cached.conversations, options.preferredFeed ?? cached.activeFeed)
       : null;
     const restoredMatchesFeed = Boolean(
@@ -2632,14 +2634,30 @@ export class WorkspaceController {
               : list === "roster"
                 ? rosterSeq
                 : undefined,
-        }).catch(orRecord(list)),
+        }).catch(orRecord(list)).then((patch) => {
+          // A DM can be opened as soon as the directory arrives. Resolve its owner
+          // independently of slower file, overview and realtime requests.
+          if (options.directoryFirst && !signal.aborted && pinned.isCurrent(workspaceId) &&
+            ((list === "members" && membersSeq === this.membersRefreshSeq) ||
+             (list === "roster" && rosterSeq === this.rosterRefreshSeq))) {
+            this.patchIfChanged(patch);
+          }
+          return patch;
+        }),
       );
       const waitingPromise = this.readWaitingQueues(pinned, workspaceId, signal);
 
       // Start active feed history as soon as conversations arrive, overlapping overview/files/todos/waiting/realtime.
       const membersIdx = WORKSPACE_LISTS.indexOf("members");
       const rosterIdx = WORKSPACE_LISTS.indexOf("roster");
-      const firstFeedPromise = Promise.all([
+      // A phone opens the directory. Its first tap owns navigation, even if members,
+      // roster, files or the realtime subscription are still in flight.
+      const firstFeedPromise = options.directoryFirst ? convPromise.then((convRes) => {
+        if (signal.aborted || !pinned.isCurrent(workspaceId)) return null;
+        const directory = splitConversations(asArray(convRes.conversations), pinned.userId);
+        this.patchIfChanged({ ...directory, loading: false, listsLoaded: true });
+        return { ...directory, activeFeed: null };
+      }) : Promise.all([
         convPromise,
         membersIdx >= 0 ? listPromises[membersIdx]! : Promise.resolve({} as Partial<WorkspaceControllerState>),
         rosterIdx >= 0 ? listPromises[rosterIdx]! : Promise.resolve({} as Partial<WorkspaceControllerState>),
@@ -2704,7 +2722,7 @@ export class WorkspaceController {
         firstFeedPromise,
         connectPromise,
       ]);
-      if (!pinned.isCurrent(workspaceId)) return;
+      if (signal.aborted || !pinned.isCurrent(workspaceId)) return;
 
       const { channels, conversations } = feedHydrated
         ? { channels: feedHydrated.channels, conversations: feedHydrated.conversations }
@@ -2766,18 +2784,17 @@ export class WorkspaceController {
       }
 
       this.patchIfChanged({
-        channels,
-        conversations,
+        ...(options.directoryFirst ? {} : { channels, conversations, activeFeed }),
         ...listPatch,
         ...waitingPatch,
         failedReads,
-        activeFeed,
         loading: false,
         listsLoaded: true,
       });
 
       this.saveCurrentWorkspaceSnapshot(pinned, workspaceId);
     } catch (error) {
+      if (signal.aborted) return;
       if (pinned.isCurrent(workspaceId) && !(error instanceof StaleContextError)) {
         this.workspaceSnapshots.delete(this.workspaceSnapshotKey(pinned.loginId, pinned.userId, workspaceId));
         if (this.storage) {

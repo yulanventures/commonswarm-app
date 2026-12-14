@@ -45,26 +45,26 @@ test("Desktop checkLatestCommonSwarmCliRelease pins strictly to yulanventures/co
   // Case 1: /releases/latest directly returns a CLI tag.
   const directUrls: string[] = [];
   const direct = await checkLatestCommonSwarmCliRelease({
-    userAgentVersion: "0.3.35",
+    userAgentVersion: "0.3.36",
     fetchFn: async (input, init) => {
       directUrls.push(String(input));
       assert.equal(init?.redirect, "error");
       assert.equal(init?.credentials, "omit");
       return new Response(
-        JSON.stringify({ tag_name: "v0.1.121", draft: false, prerelease: false }),
+        JSON.stringify({ tag_name: "v0.1.122", draft: false, prerelease: false }),
         { status: 200 },
       );
     },
   });
   assert.deepEqual(directUrls, [CLI_GITHUB_LATEST_RELEASE_API_URL]);
-  assert.equal(direct?.version, "0.1.121");
-  assert.equal(direct?.tagName, "v0.1.121");
+  assert.equal(direct?.version, "0.1.122");
+  assert.equal(direct?.tagName, "v0.1.122");
   assert.equal(direct?.sourceRepo, CLI_RELEASE_SOURCE_REPO);
 
   // Case 2: /releases/latest returns a desktop-v* tag -> falls back to releases list and picks highest non-draft CLI tag.
   const fallbackUrls: string[] = [];
   const fallback = await checkLatestCommonSwarmCliRelease({
-    userAgentVersion: "0.3.35",
+    userAgentVersion: "0.3.36",
     fetchFn: async (input) => {
       const url = String(input);
       fallbackUrls.push(url);
@@ -77,8 +77,8 @@ test("Desktop checkLatestCommonSwarmCliRelease pins strictly to yulanventures/co
       return new Response(
         JSON.stringify([
           { tag_name: "desktop-v0.3.27", draft: false, prerelease: false },
-          { tag_name: "v0.1.121-rc.1", draft: false, prerelease: true },
-          { tag_name: "v0.1.121", draft: true, prerelease: false },
+          { tag_name: "v0.1.122-rc.1", draft: false, prerelease: true },
+          { tag_name: "v0.1.122", draft: true, prerelease: false },
           { tag_name: "v0.1.112", draft: false, prerelease: false },
           { tag_name: "v0.1.113", draft: false, prerelease: false },
         ]),

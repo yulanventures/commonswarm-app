@@ -4640,6 +4640,7 @@ export class HostBroker {
       confirmWithPlacement();
       const thread = asRecord(projection.thread);
       const runs = Array.isArray(projection.runs) ? projection.runs : [];
+      const nodes = Array.isArray(projection.nodes) ? projection.nodes : [];
       const runtimeRequests = Array.isArray(projection.runtimeRequests) ? projection.runtimeRequests : [];
       const checkpoints = Array.isArray(projection.checkpoints) ? projection.checkpoints : [];
       const checkpointScopes = Array.isArray(projection.checkpointScopes) ? projection.checkpointScopes : [];
@@ -4668,7 +4669,14 @@ export class HostBroker {
       if ((command.type === "runtime-request.respond" || command.type === "thread.user-input.dismiss") &&
           !runtimeRequests.some((raw) => {
             const req = asRecord(raw);
-            return Boolean(req && req.id === command.requestId && req.threadId === threadId);
+            if (!req || req.id !== command.requestId) return false;
+            // V2 anchors requests through execution nodes. Any legacy thread ID must also agree.
+            if (req.threadId !== undefined && req.threadId !== threadId) return false;
+            if (req.nodeId === undefined) return req.threadId !== undefined;
+            return typeof req.nodeId === "string" && nodes.some((rawNode) => {
+              const node = asRecord(rawNode);
+              return !!node && node.id === req.nodeId && node.threadId === threadId && node.runtimeRequestId === req.id;
+            });
           })) {
         throw new HostBrokerError("stock_command_unavailable", "Runtime request is unavailable.", 403);
       }

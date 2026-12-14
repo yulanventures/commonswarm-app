@@ -3652,7 +3652,7 @@ export class StockEngineBridge {
     const allowProjectOverrides = !hostScoped && projectSettingsAllowed;
     const settingsProviders = allowProjectOverrides && allowed ? allowed : [];
     this.recordLocalOwnerSettings(r, stockRecord(config.settings) ?? stockRecord(config.sparseSettings), allowed);
-    const managedPolicy = allowed && this.providerSetupAdmitted(r) ? stockManagedPolicySummary(allowed) : null;
+    const managedPolicy = allowed && this.providerSetupAdmitted(r) ? stockManagedPolicySummary(allowed, r.scope.runtimeCeiling) : null;
     const providers = this.sanitizeProviders(r, config.providers, allowed);
     const profiles = stockRecord(config.modelCapabilityProfiles)
       ? stockRecord(this.clean(r, config.modelCapabilityProfiles))

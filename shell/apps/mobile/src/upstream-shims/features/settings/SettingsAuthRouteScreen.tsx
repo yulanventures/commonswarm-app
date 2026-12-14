@@ -58,6 +58,7 @@ export function SettingsAuthRouteScreen() {
 
   return (
     <ScrollView
+      contentInsetAdjustmentBehavior="automatic"
       style={{ flex: 1, backgroundColor: "#0b0c0f" }}
       contentContainerStyle={{ padding: 16, gap: 14 }}
     >

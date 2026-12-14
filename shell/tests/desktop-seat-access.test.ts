@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { agentCredentialStore, credentialLineageKey } from "../../src/cloud/agent-credential.js";
 import { cloudTarget } from "../../src/cloud/config.js";
@@ -197,6 +197,63 @@ for (const [reason, code, change] of [
   });
 }
 
+for (const phase of ["during fetch", "after provisioning"] as const) {
+  test(`cancelled ensure preserves an existing credential ${phase}`, async t => {
+    const f = fixture(t);
+    assert.ok("dir" in await f.ensure());
+    const mintsBefore = f.state.mints;
+    const revokesBefore = f.revokes.length;
+    const files = () => ["credential.json", "profile.json"].map(file => readFileSync(join(f.dir(), file)));
+    const before = files();
+    f.calls.length = 0;
+    let proceed = true;
+    if (phase === "during fetch") {
+      const fetch = globalThis.fetch;
+      t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+        const response = await fetch(...args);
+        proceed = false;
+        return response;
+      });
+    } else {
+      // The first broker read after renewal is the final stillBound check.
+      const getStatus = f.broker.getStatus;
+      t.mock.method(f.broker, "getStatus", async (socket: string) => {
+        if (f.calls.includes("renew_agent_session")) proceed = false;
+        return getStatus(socket);
+      });
+    }
+    assert.deepEqual(await f.service.ensure({
+      ...request(f.initial), reenable: false, shouldProceed: () => proceed,
+    }), { code: "not_enabled" });
+    assert.deepEqual(f.calls, phase === "during fetch" ? ["members"] : ["members", "renew_agent_session"]);
+    assert.equal(f.revokes.length, revokesBefore);
+    assert.equal(f.state.mints, mintsBefore);
+    assert.deepEqual(files(), before);
+  });
+}
+
+for (const interrupted of [false, true]) {
+  test(`cancelled ensure revokes its own mint in ${interrupted ? "an interrupted" : "a new"} placement`, async t => {
+    const f = fixture(t);
+    if (interrupted) seedPlacement(f.dir());
+    let proceed = true;
+    f.state.onMint = () => { proceed = false; };
+    assert.deepEqual(await f.service.ensure({
+      ...request(f.initial), reenable: false, shouldProceed: () => proceed,
+    }), { code: "not_enabled" });
+    assert.equal(f.state.mints, 1);
+    assert.deepEqual(f.revokes, [{ tokenId: f.mintedIds()[0], held: true }]);
+    assert.ok(!existsSync(f.dir()));
+  });
+}
+
+function seedPlacement(dir: string) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, ".desktop-seat.json"), JSON.stringify({
+    version: 1, seat: basename(dir), workspace_id: workspace,
+  }), { mode: 0o600 });
+}
+
 test("switching account during mint cannot install the agent key", async t => {
   const { state, ensure, dir } = fixture(t);
   state.onMint = () => { state.current = false; };
@@ -388,6 +445,7 @@ test("a directory that never stored a key is removed without contacting the serv
 });
 
 for (const [name, refusal, attempts, warning, action] of [
+  ["resume respects a pre-existing off marker", null, 1, "seat_access_failed", "resumeOff"],
   ["returns unchanged before background setup succeeds", null, 1, null],
   ["returns unchanged before background setup fails", null, 2, "seat_access_setup_failed", "failMint"],
   ["recovers from setup failure", "setup_failed", 2, null],
@@ -422,6 +480,7 @@ for (const [name, refusal, attempts, warning, action] of [
     const setup = t.mock.method(DesktopSeatAccess.prototype, "ensure");
     if (refusal) setup.mock.mockImplementationOnce(async () => ({ code: refusal }));
     const release = t.mock.method(DesktopSeatTools.prototype, "releaseBinding");
+    let interruptedSeat: LocalBindingRecord | undefined;
     const desktop = new DesktopHost({
       config: { apiUrl: target.url, anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
       dataDir: f.data, platform: "darwin", getMainFrame: () => frame as never,
@@ -431,6 +490,10 @@ for (const [name, refusal, attempts, warning, action] of [
       onboardingBrokerIpc: {
         ...f.broker, approveControlKey: async () => assert.fail(),
         addOrUpdateBinding: async (_socket, _token, row) => {
+          if (action === "resumeOff" && !interruptedSeat) {
+            interruptedSeat = row;
+            throw new Error("interrupt launch before local confirmation");
+          }
           f.status.bindings.push(row);
           f.status.active_binding_ids.push(row.binding_id);
           return row;
@@ -455,10 +518,18 @@ for (const [name, refusal, attempts, warning, action] of [
       });
       desktop.accounts.setActiveWorkspace(workspace);
       const { activeAccount, viewGeneration } = desktop.getAuthStateSnapshot();
-      const response = await desktop.handleIpc(DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT, { senderFrame: frame } as never, {
+      const launch = () => desktop.handleIpc(DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT, { senderFrame: frame } as never, {
         context: { loginId: activeAccount!.loginId, viewGeneration, workspaceId: workspace },
         workspaceId: workspace, name: "Builder", provider: "codex", cwd: stateDir, operationId,
       });
+      if (action === "resumeOff") {
+        assert.equal((await launch()).ok, false);
+        assert.ok(interruptedSeat);
+        const dir = f.dir(interruptedSeat);
+        seedPlacement(dir);
+        writeFileSync(join(dir, ".desktop-seat-off.json"), "true", { mode: 0o600 });
+      }
+      const response = await launch();
       assert.equal(response.ok, true, JSON.stringify(response));
       assert.equal(f.state.mints, 0);
       const seat = f.status.bindings[0]!;
@@ -492,7 +563,14 @@ for (const [name, refusal, attempts, warning, action] of [
       assert.equal(setup.mock.callCount(), attempts);
       const expectedReleases = action === "disable" ? attempts + 1 : attempts;
       assert.deepEqual(release.mock.calls.map(call => call.arguments[0]), Array(expectedReleases).fill(seat.binding_id));
-      assert.equal(f.state.mints, attempts - (refusal ? 1 : 0));
+      if (action === "resumeOff") {
+        assert.deepEqual(request(seat), request(interruptedSeat!));
+        assert.ok(existsSync(join(f.dir(seat), ".desktop-seat-off.json")));
+        assert.equal(f.state.mints, 0);
+        assert.equal(f.revokes.length, 0);
+      } else {
+        assert.equal(f.state.mints, attempts - (refusal ? 1 : 0));
+      }
       assert.deepEqual(response, expected);
       assert.equal(existsSync(join(f.dir(seat), "profile.json")), !warning && action !== "destroy" && action !== "disable");
       assert.deepEqual(warnings(), warning ? [warning] : []);

@@ -55,7 +55,7 @@ function baseLocalStatus(
     state: hosting.state === "running" ? "running" : "stopped",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.35",
+    appVersion: "0.3.36",
     deviceId: hosting.deviceId,
     deviceGeneration: hosting.deviceGeneration,
     ownerUserId: hosting.ownedByThisAccount ? OWNER : null,
@@ -487,7 +487,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
 
   const poisonedDesktopSnapshot: DesktopDebugLogSnapshot = {
     runtime: "desktop",
-    appVersion: "0.3.35",
+    appVersion: "0.3.36",
     platform: "darwin",
     arch: "arm64",
     entries: [
@@ -540,7 +540,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   });
 
   const serialized = JSON.stringify(viewA);
-  assert.equal(viewA.appVersion, "0.3.35");
+  assert.equal(viewA.appVersion, "0.3.36");
   assert.equal(viewA.keyStatusLabel, "Ready");
   assert.equal(viewA.hosts.length, 1);
   assert.equal(viewA.entries.length, 2);
@@ -898,7 +898,7 @@ test("legacy snapshots without hosting require affirmative owner match and redac
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.35",
+    appVersion: "0.3.36",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId: OTHER_OWNER,
@@ -1116,7 +1116,7 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.35",
+    appVersion: "0.3.36",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId,

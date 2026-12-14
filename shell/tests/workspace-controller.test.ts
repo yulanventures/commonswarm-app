@@ -2065,3 +2065,49 @@ test("WorkspaceController overview refresh invalidates matching cache on failure
   controller.destroy();
   accounts.destroy();
 });
+
+test("mobile directory opens before secondary reads and preserves the first tap", async (t) => {
+  const accounts = new ShellAccountManager({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    goTrue: createTestGoTrue(),
+    storage: createMemoryKeyValueStorage(),
+    locks: createInProcessLockPort(),
+    registeredCallbackUrls: [CALLBACK_URL],
+  });
+  await signInAccount(accounts, "user-a-code");
+  const transport = new FakeWorkspaceTransport();
+  const controller = new WorkspaceController({ accounts, connection: new ShellConnectionManager({ transport }) });
+  t.after(() => {
+    controller.destroy();
+    accounts.destroy();
+  });
+  const workspaceId = "10000000-0000-4000-8000-000000000001";
+  const general = "20000000-0000-4000-8000-000000000001";
+  const project = "20000000-0000-4000-8000-000000000002";
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  transport.readResponder = async ({ resource }) => {
+    if (resource === "conversations") return { conversations: [
+      { conversation_id: general, kind: "general", slug: "general", joined: true },
+      { conversation_id: project, kind: "public_channel", slug: "project", joined: true },
+    ] };
+    if (resource === "roster") await pending;
+    return {};
+  };
+  const opening = controller.selectWorkspace(workspaceId, { directoryFirst: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(controller.getState().loading, false);
+  assert.equal(controller.getState().channels.length, 2);
+  assert.equal(controller.getState().activeFeed, null);
+  assert.equal(transport.readLog.some((read) => read.resource === "conversation_history"), false);
+  const target = { kind: "channel" as const, channelId: project };
+  await controller.selectFeed(target);
+  release();
+  await opening;
+  assert.deepEqual(controller.getState().activeFeed, target);
+  assert.equal(transport.readLog.filter((read) => read.resource === "conversation_history").length, 1);
+  await controller.selectWorkspace("10000000-0000-4000-8000-000000000002", { directoryFirst: true });
+  await controller.selectWorkspace(workspaceId, { directoryFirst: true });
+  assert.equal(controller.getState().activeFeed, null, "a cached workspace also opens its directory");
+  assert.deepEqual(controller.getState().signals, []);
+});

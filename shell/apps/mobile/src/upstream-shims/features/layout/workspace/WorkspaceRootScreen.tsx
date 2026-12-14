@@ -1,20 +1,25 @@
-import React, { use, useEffect, useState } from "react";
-import { Pressable, Text, View, useWindowDimensions } from "react-native";
+import React, { useState } from "react";
+import { Pressable, StatusBar, Text, View } from "react-native";
 import { useNavigation } from "@react-navigation/native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
+import IconHome from "@tabler/icons-react-native/IconHome";
+import IconMessages from "@tabler/icons-react-native/IconMessages";
+import IconRobot from "@tabler/icons-react-native/IconRobot";
+import IconBell from "@tabler/icons-react-native/IconBell";
+import IconBrain from "@tabler/icons-react-native/IconBrain";
+import IconChevronLeft from "@tabler/icons-react-native/IconChevronLeft";
+import IconPlus from "@tabler/icons-react-native/IconPlus";
 
-import { CompactBrandTitle } from "../../../components/CompactBrandTitle";
-import { HeaderItemsWidthContext } from "../../../native/header-items-width";
 import { NativeStackScreenOptions } from "../../../native/StackHeader";
-import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../../native/native-glass";
-import { useNativeColumnLayoutMetrics } from "../../../native/native-layout-metrics";
+import { useAtomValue } from "@effect/atom-react";
+import { steadyNavigationThreadShellsAtom } from "../../../state/threads";
+import { useSelectWorkspaceDetail } from "./useSelectWorkspaceDetail";
+import { useWorkspaceState } from "../../../state/workspace";
 import { HomeRouteScreen } from "../../home/HomeRouteScreen";
-import { WorkspaceConnectionTitle } from "../../home/WorkspaceConnectionTitle";
 import { IssuesScreen } from "../../issues/IssuesScreen";
 import { PullRequestsScreen } from "../../pull-requests/PullRequestsScreen";
 import { WorkspaceSettingsList } from "../../settings/SettingsRouteScreen";
-import { openSettings } from "../../settings/settings-navigation";
 import { useAdaptiveWorkspaceLayout } from "../AdaptiveWorkspaceLayout";
 import { WorkspaceExtraTab } from "./WorkspaceExtraTab";
 import {
@@ -24,279 +29,256 @@ import {
   useWorkspaceTabs,
 } from "./WorkspaceTabsContext";
 import { WorkspaceToolbar } from "./WorkspaceToolbar";
-import { workspaceUsesColumns } from "./workspace-tabs-state";
 import { resolveMobileTabBadges } from "../../../../lib/mobile-surfaces-model.ts";
 import { MobileBrainFilesView } from "../../../../surfaces/MobileBrainFilesView.tsx";
 import { MobileChannelsView } from "../../../../surfaces/MobileChannelsView.tsx";
 import { MobileWaitingView } from "../../../../surfaces/MobileWaitingView.tsx";
 import { useCommonSwarmAuth } from "../../cloud/CloudAuthProvider.tsx";
 
-type CommonSwarmSurface = "agents" | "chat" | "waiting" | "brain" | "settings";
+const tabs = [
+  { id: "home", label: "Home", Icon: IconHome },
+  { id: "dms", label: "DMs", Icon: IconMessages },
+  { id: "agents", label: "Agents", Icon: IconRobot },
+  { id: "waiting", label: "Waiting", Icon: IconBell },
+  { id: "brain", label: "Brain", Icon: IconBrain },
+] as const;
 
-const SURFACE_TABS: ReadonlyArray<{
-  readonly id: CommonSwarmSurface;
-  readonly label: string;
-}> = [
-  { id: "agents", label: "Agents" },
-  { id: "chat", label: "Chat" },
-  { id: "waiting", label: "Waiting" },
-  { id: "brain", label: "Brain" },
-  { id: "settings", label: "Settings" },
-];
-
-const SURFACE_TITLES: Readonly<Record<CommonSwarmSurface, string>> = {
-  agents: "Agents",
-  chat: "Chat",
-  waiting: "Waiting",
-  brain: "Brain",
-  settings: "Settings",
-};
-
-const STOCK_SUB_VIEW_LABELS: Readonly<Record<string, string>> = {
+type Surface = (typeof tabs)[number]["id"] | "settings" | "files";
+const stockLabels = {
   pullRequests: "Pull Requests",
   issues: "Issues",
   workflows: "Workflows",
   usage: "Usage",
 };
 
-const BOTTOM_TAB_BAR_HEIGHT = 56;
-
-function WorkspaceRootTitle(props: {
-  readonly columnWidth: number;
-  readonly surface: CommonSwarmSurface;
-  readonly onOpenEnvironments: () => void;
-}) {
-  const maxWidth = Math.max(0, props.columnWidth - (use(HeaderItemsWidthContext) ?? 160));
-  return (
-    <View style={{ width: maxWidth, minHeight: 32, justifyContent: "center" }}>
-      <WorkspaceConnectionTitle
-        brand={
-          <CompactBrandTitle
-            accessibilityLabel={`CommonSwarm, ${SURFACE_TITLES[props.surface]}`}
-            fit
-          />
-        }
-        maxWidth={maxWidth}
-        onPress={props.onOpenEnvironments}
-      />
-    </View>
-  );
-}
-
 function WorkspaceRootContent() {
   const navigation = useNavigation();
-  const { width: windowWidth } = useWindowDimensions();
+  const selectDetail = useSelectWorkspaceDetail();
+  const threadShells = useAtomValue(steadyNavigationThreadShellsAtom);
   const { startNewTask } = useAdaptiveWorkspaceLayout();
-  const columnMetrics = useNativeColumnLayoutMetrics();
-  const width = columnMetrics?.width ?? windowWidth;
   const insets = useSafeAreaInsets();
   const keyboardHeight = useKeyboardState((keyboard) => keyboard.height);
   const workspace = useWorkspaceTabs()!;
   const controls = useWorkspaceTabControls()!;
-  const { host, authState, workspaceState } = useCommonSwarmAuth();
-  const [surface, setSurface] = useState<CommonSwarmSurface>("agents");
-
-  const activeLoginId = authState.activeAccount?.loginId ?? "";
-  useEffect(() => {
-    setSurface("agents");
-  }, [activeLoginId]);
-
+  const { host, workspaceState, stockStatus, refreshHosts } = useCommonSwarmAuth();
+  const [surface, setSurface] = useState<Surface>("home");
+  const [homeVisit, setHomeVisit] = useState(0);
+  const { state } = useWorkspaceState();
   const badges = resolveMobileTabBadges(workspaceState);
   const stockTab = workspace.state.selectedTab;
-  const showingStockSubView = surface === "agents" && stockTab !== "threads";
-
-  const handleSelectSurface = (next: CommonSwarmSurface) => {
+  const stockPage = surface === "agents" && stockTab !== "threads";
+  const threads =
+    surface === "agents" && !stockPage && state.hasConnections && !state.isLoadingConnections;
+  const nativeHeader = threads || stockPage;
+  const select = (next: Surface) => {
     setSurface(next);
     if (next === "agents") {
       controls.dispatch({ type: "select", tab: "threads" });
-      return;
-    }
-    if (next === "waiting") {
+      refreshHosts();
+    } else if (next === "waiting") {
       void host?.controller.refreshWaiting({ ifIdle: true }).catch(() => {});
-    } else if (next === "brain") {
+    } else if (next === "brain" || next === "files") {
       void host?.controller.refreshFiles().catch(() => {});
-    } else if (next === "chat") {
+    } else if (next === "home" || next === "dms") {
+      if (next === "dms") {
+        refreshHosts();
+        void host?.controller.refreshPeople({ ifIdle: true }).catch(() => {});
+      }
+      setHomeVisit((n) => n + 1);
       void host?.controller.refreshConversations().catch(() => {});
     }
   };
-
-  const handleOpenStockSubTab = (tab: "pullRequests" | "issues" | "workflows" | "usage") => {
-    controls.dispatch({ type: "select", tab });
-    setSurface("agents");
-  };
-
-  const bottomClearance = Math.max(insets.bottom + BOTTOM_TAB_BAR_HEIGHT, keyboardHeight) + 12;
-  const context = { ...controls, bottomClearance };
-
-  const renderHeaderTitle = () => (
-    <WorkspaceRootTitle
-      columnWidth={width}
-      surface={surface}
-      onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
-    />
-  );
+  const stockTitle =
+    stockPage && stockTab in stockLabels
+      ? stockLabels[stockTab as keyof typeof stockLabels]
+      : "Agents";
 
   return (
-    <WorkspaceTabsContext value={context}>
-      <View style={{ flex: 1, backgroundColor: "#0b0c0f" }}>
-        <NativeStackScreenOptions
-          optionsVersion={[surface, stockTab, width]}
-          options={{
-            title: SURFACE_TITLES[surface],
-            headerShown: true,
-            headerTransparent: NATIVE_LIQUID_GLASS_SUPPORTED,
-            headerStyle: NATIVE_LIQUID_GLASS_SUPPORTED
-              ? { backgroundColor: "transparent" }
-              : { backgroundColor: "#0b0c0f" },
-            unstable_headerLeftItems: () => [],
-            headerTitle: renderHeaderTitle,
-          }}
-        />
-
-        {showingStockSubView ? (
-          <View
+    <WorkspaceTabsContext value={{ ...controls, bottomClearance: 12 }}>
+      <NativeStackScreenOptions
+        optionsVersion={[surface, stockTab, nativeHeader]}
+        options={{
+          title: stockTitle,
+          headerShown: nativeHeader,
+          headerTransparent: false,
+          statusBarStyle: nativeHeader ? "auto" : "light",
+          ...(nativeHeader ? {} : { headerSearchBarOptions: undefined }),
+        }}
+      />
+      <StatusBar barStyle={nativeHeader ? "default" : "light-content"} />
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: "#0b0c0f",
+          paddingTop: nativeHeader ? 0 : insets.top,
+          paddingLeft: insets.left,
+          paddingRight: insets.right,
+        }}
+      >
+        {stockPage || surface === "settings" ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => select(stockPage ? "settings" : "home")}
             style={{
               flexDirection: "row",
               alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: 14,
-              paddingVertical: 8,
-              borderBottomWidth: 1,
-              borderBottomColor: "#22252a",
-              backgroundColor: "#0b0c0f",
+              minHeight: 48,
+              paddingHorizontal: 12,
+              gap: 6,
             }}
           >
-            <Pressable
-              onPress={() => controls.dispatch({ type: "select", tab: "threads" })}
-              style={{
-                backgroundColor: "#14171c",
-                borderColor: "#292c31",
-                borderWidth: 1,
-                borderRadius: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 5,
-              }}
-            >
-              <Text style={{ color: "#f0f0ed", fontSize: 12, fontWeight: "600" }}>
-                Back to Agents
-              </Text>
-            </Pressable>
-            <Text style={{ color: "#969ba5", fontSize: 13, fontWeight: "600" }}>
-              {STOCK_SUB_VIEW_LABELS[stockTab] ?? stockTab}
+            <IconChevronLeft color="#d6f25c" size={22} />
+            <Text style={{ color: "#f0f0ed", fontSize: 17, fontWeight: "700" }}>
+              {stockPage ? "Back to Settings" : "Settings"}
             </Text>
-          </View>
+          </Pressable>
         ) : null}
-
         <View style={{ flex: 1 }}>
           <SafeAreaInsetsContext value={{ ...insets, bottom: 0 }}>
-            {surface === "chat" ? (
-              <MobileChannelsView />
+            {surface === "home" || surface === "dms" ? (
+              <MobileChannelsView
+                section={surface}
+                visit={homeVisit}
+                onNavigate={select}
+                threadShells={threadShells}
+                onOpenThread={(params) => selectDetail({ name: "Thread", params })}
+                onOpenHosts={() => navigation.navigate("SettingsEnvironments")}
+              />
             ) : surface === "waiting" ? (
               <MobileWaitingView />
-            ) : surface === "brain" ? (
-              <MobileBrainFilesView />
+            ) : surface === "brain" || surface === "files" ? (
+              <MobileBrainFilesView key={surface} initialView={surface} />
             ) : surface === "settings" ? (
-              <WorkspaceSettingsList onOpenStockTab={handleOpenStockSubTab} />
+              <WorkspaceSettingsList
+                onOpenStockTab={(tab) => {
+                  controls.dispatch({ type: "select", tab });
+                  setSurface("agents");
+                }}
+              />
             ) : stockTab === "pullRequests" ? (
               <PullRequestsScreen />
             ) : stockTab === "issues" ? (
               <IssuesScreen />
             ) : stockTab === "usage" || stockTab === "workflows" ? (
               <WorkspaceExtraTab tab={stockTab} />
-            ) : (
+            ) : threads ? (
               <HomeRouteScreen />
+            ) : (
+              <View style={{ padding: 18, gap: 12 }}>
+                <Text style={{ color: "#f0f0ed", fontSize: 22, fontWeight: "700" }}>Agents</Text>
+                <Text style={{ color: "#c5ccd6", fontSize: 16 }}>
+                  {stockStatus.pairedCount
+                    ? "Waiting for an agent host to connect"
+                    : "No connected agent hosts"}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => navigation.navigate("SettingsEnvironments")}
+                  style={{ minHeight: 48, justifyContent: "center" }}
+                >
+                  <Text style={{ color: "#d6f25c", fontSize: 16, fontWeight: "600" }}>
+                    Hosts &amp; Pairing
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={refreshHosts}
+                  style={{ minHeight: 44 }}
+                >
+                  <Text style={{ color: "#8ab2ff", fontSize: 16 }}>Refresh hosts</Text>
+                </Pressable>
+              </View>
             )}
           </SafeAreaInsetsContext>
         </View>
-
-        {surface === "agents" && workspaceUsesColumns(stockTab) ? (
-          <WorkspaceToolbar onNewTask={startNewTask} />
+        {nativeHeader ? <WorkspaceToolbar onNewTask={startNewTask} /> : null}
+        {threads && keyboardHeight === 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="New agent thread"
+            onPress={startNewTask}
+            style={{
+              position: "absolute",
+              bottom: insets.bottom + 80,
+              right: 18,
+              padding: 14,
+              borderRadius: 28,
+              backgroundColor: "#d6f25c",
+            }}
+          >
+            <IconPlus size={24} color="#151b0a" />
+          </Pressable>
         ) : null}
-
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingHorizontal: 8,
-            paddingTop: 6,
-            paddingBottom: Math.max(8, insets.bottom),
-            backgroundColor: "#0b0c0f",
-            borderTopWidth: 1,
-            borderTopColor: "#22252a",
-            gap: 4,
-          }}
-        >
-          {SURFACE_TABS.map((tab) => {
-            const active = surface === tab.id;
-            const badge =
-              tab.id === "chat"
-                ? badges.chatUnread
-                : tab.id === "waiting"
-                  ? badges.waitingCount
-                  : 0;
-            return (
-              <Pressable
-                key={tab.id}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => handleSelectSurface(tab.id)}
-                style={{
-                  flex: 1,
-                  paddingVertical: 8,
-                  paddingHorizontal: 4,
-                  borderRadius: 10,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: active ? "#1b1f26" : "transparent",
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {keyboardHeight === 0 ? (
+          <View
+            style={{
+              flexDirection: "row",
+              paddingHorizontal: 8,
+              paddingTop: 6,
+              paddingBottom: Math.max(8, insets.bottom),
+              borderTopWidth: 1,
+              borderTopColor: "#22252a",
+              backgroundColor: "#111317",
+            }}
+          >
+            {tabs.map(({ id, label, Icon }) => {
+              const active = surface === id || (surface === "files" && id === "brain");
+              const count =
+                id === "home" ? badges.chatUnread : id === "waiting" ? badges.waitingCount : 0;
+              const color = active ? "#d6f25c" : "#969ba5";
+              return (
+                <Pressable
+                  key={id}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={count ? label + ", " + count : label}
+                  onPress={() => select(id)}
+                  style={{
+                    flex: 1,
+                    minHeight: 52,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 3,
+                  }}
+                >
+                  <View style={{ width: 23, height: 23 }}>
+                    <Icon size={23} color={color} strokeWidth={active ? 2.3 : 1.8} />
+                    {count > 0 ? (
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: 16,
+                          top: -4,
+                          backgroundColor: "#d6f25c",
+                          borderRadius: 10,
+                          paddingHorizontal: 4,
+                          minWidth: 16,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: "#151b0a",
+                            fontSize: 11,
+                            fontWeight: "700",
+                            textAlign: "center",
+                          }}
+                        >
+                          {count > 99 ? "99+" : count}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
                   <Text
                     numberOfLines={1}
-                    style={{
-                      color: active ? "#d6f25c" : "#969ba5",
-                      fontSize: 12,
-                      fontWeight: active ? "700" : "500",
-                    }}
+                    style={{ color, fontSize: 12, fontWeight: active ? "700" : "500" }}
                   >
-                    {tab.label}
+                    {label}
                   </Text>
-                  {badge > 0 ? (
-                    <View
-                      style={{
-                        backgroundColor: "#d6f25c",
-                        borderRadius: 999,
-                        minWidth: 16,
-                        paddingHorizontal: 4,
-                        paddingVertical: 1,
-                        alignItems: "center",
-                      }}
-                    >
-                      <Text style={{ color: "#151b0a", fontSize: 10, fontWeight: "700" }}>
-                        {badge > 99 ? "99+" : badge}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              </Pressable>
-            );
-          })}
-          {surface === "agents" ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="New agent thread"
-              onPress={startNewTask}
-              style={{
-                backgroundColor: "#d6f25c",
-                borderRadius: 10,
-                paddingHorizontal: 11,
-                paddingVertical: 8,
-              }}
-            >
-              <Text style={{ color: "#151b0a", fontSize: 12, fontWeight: "700" }}>+ New</Text>
-            </Pressable>
-          ) : null}
-        </View>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
       </View>
     </WorkspaceTabsContext>
   );
@@ -304,11 +286,15 @@ function WorkspaceRootContent() {
 
 export function WorkspaceRootScreen() {
   const workspace = useWorkspaceTabControls();
-  return workspace ? (
-    <WorkspaceRootContent />
-  ) : (
-    <WorkspaceTabsProvider>
-      <WorkspaceRootContent />
-    </WorkspaceTabsProvider>
+  const { authState } = useCommonSwarmAuth();
+  const root = (
+    <WorkspaceRootContent
+      key={JSON.stringify([
+        authState.activeAccount?.loginId,
+        authState.activeWorkspaceId,
+        authState.viewGeneration,
+      ])}
+    />
   );
+  return workspace ? root : <WorkspaceTabsProvider>{root}</WorkspaceTabsProvider>;
 }

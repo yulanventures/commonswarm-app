@@ -1155,7 +1155,7 @@ test("provider rows, policy and the update flag are projected for the local owne
     for (const event of [snapshot, delta, statuses]) decodeUnknownSync(ServerConfigStreamEvent)(event);
     assert.deepEqual(strict(ManagedPolicySummary)(snapshot.config.managedPolicy), {
       organization: "CommonSwarm", lockedSettings: ["providerInstances", "mcpServers"],
-      limits: { providers: {
+      limits: { maxRuntimeMode: "approval-required", webhookTasks: false, providers: {
         allowedDrivers: ["claudeAgent", "codex"],
         lockedInstanceFields: {
           claudeAgent: ["config.launchArgs", "config.setupMode", "environment"],
@@ -1224,6 +1224,22 @@ test("providers:manage is projected only to a local owner whose policy allows a 
     assert.ok(!session.permissions.includes("access:write"), `${label} access:write`);
     // No preview owner port in this fixture, even though its lease has the scope.
     assert.ok(!session.permissions.includes("preview:operate"), `${label} preview:operate`);
+  }
+});
+
+test("stock policy publishes the runtime ceiling and disables webhook tasks", () => {
+  for (const mode of ["approval-required", "auto-accept-edits", "auto", "full-access"] as const) {
+    const policy = strict(ManagedPolicySummary)(stockManagedPolicySummary(["codex"], mode));
+    assert.equal(policy.limits.maxRuntimeMode, mode);
+    assert.equal(policy.limits.webhookTasks, false);
+  }
+  for (const summary of [
+    stockManagedPolicySummary(["codex"]),
+    stockManagedPolicySummary(["codex"], "unknown" as never),
+  ]) {
+    const policy = strict(ManagedPolicySummary)(summary);
+    assert.equal(policy.limits.maxRuntimeMode, "approval-required");
+    assert.equal(policy.limits.webhookTasks, false);
   }
   assert.equal(stockManagedPolicySummary(["hermes"]), null);
   assert.equal(stockManagedPolicySummary([]), null);

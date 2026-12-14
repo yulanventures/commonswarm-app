@@ -16,9 +16,9 @@ import { useCommonSwarmAuth } from "../upstream-shims/features/cloud/CloudAuthPr
 
 type SubView = "brain" | "files";
 
-export function MobileBrainFilesView() {
+export function MobileBrainFilesView({ initialView = "brain" }: { initialView?: SubView }) {
   const { host, authState, workspaceState } = useCommonSwarmAuth();
-  const [subView, setSubView] = useState<SubView>("brain");
+  const [subView, setSubView] = useState<SubView>(initialView);
   const [query, setQuery] = useState("");
   const [loadingTopic, setLoadingTopic] = useState(false);
   const [refreshing, setRefreshing] = useState(false);

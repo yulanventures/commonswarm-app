@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clampManagedRuntimeMode } from "../packages/upstream-orchestration/src/generated/contracts/managedPolicy.ts";
 import { ServerConfigStreamEvent } from "../packages/upstream-orchestration/src/generated/contracts/server.ts";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -13,7 +14,7 @@ import type { WebSocket, WebSocketServer } from "../apps/desktop/node_modules/@t
 import { deriveDesktopReadinessProof } from "../../src/host/engine-adapter/embedded-launcher.ts";
 import { sanitizeLocalProviderSummary } from "../../src/host/engine-adapter/local-provider-auth.ts";
 import { scopedRpcInput, scopedThreadHandoffState, STOCK_THREAD_ID } from "../../src/host/broker/stock-scope.ts";
-import { stockCommand, stockProjectProviderOverrides, stockThreadContextId } from "../../src/host/broker/stock-commands.ts";
+import { stockCommand, stockProjectProviderOverrides, stockScheduleWrite, stockThreadContextId } from "../../src/host/broker/stock-commands.ts";
 import {
   REMOTE_STOCK_MAX_QUEUED_EVENTS,
   REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES,
@@ -4468,6 +4469,51 @@ const scheduleDraft = {
   workspaceStrategy: { type: "root" }, modelSelection: { instanceId: "codex", model: "model" },
   schedule: { type: "interval", everyMs: 60_000 }, runtimeMode: "approval-required", interactionMode: "default",
 };
+test("stock schedule writes require the root checkout", () => {
+  const write = (type: string) => stockScheduleWrite("scheduledTasks.upsert", {
+    ...scheduleDraft, workspaceStrategy: { type },
+  }, { localOwner: true });
+  assert.deepEqual(write("root")?.workspaceStrategy, { type: "root" });
+  assert.equal(write("worktree"), null);
+});
+
+for (const runtimeCeiling of ["approval-required", "auto"] as const) {
+  test(`stock schedule dialog clamps full-access to ${runtimeCeiling} before upsert`, { timeout: 8_000 }, async (t) => {
+    const host = await engine(t);
+    const denials: unknown[][] = [];
+    const writes: unknown[] = [];
+    const ui = harness(t, host.lease, undefined, {
+      authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+      providerSetup: { call: async () => ({}), subscribe: async () => () => {} },
+      onDenied: (...args) => { denials.push(args); },
+      writeSchedule: async (_context, _scope, _method, input) => {
+        writes.push(input.runtimeMode);
+        return { task: { ...scheduleTask, ...input } };
+      },
+    }, { localOwner: true, runtimeCeiling, allowedProviders: ["codex"] });
+    const { reference } = await ui.register();
+    await ui.open(reference);
+    await ui.send(reference, 1, "subscribeServerConfig", {});
+    await host.send("1", [{ type: "snapshot", config: {
+      environment: { environmentId: engineEnvironmentId, platform: { os: "darwin", arch: "arm64" }, serverVersion: "1" },
+      providers: [], settings: {},
+    } }]);
+    const snapshot = (await ui.rpcReply(1)).values[0];
+    const policy = snapshot.config.managedPolicy;
+    assert.equal(policy.limits.maxRuntimeMode, runtimeCeiling);
+    assert.equal(policy.limits.webhookTasks, false);
+    const runtimeMode = clampManagedRuntimeMode(policy, "full-access");
+    assert.equal(runtimeMode, runtimeCeiling);
+    const draft = { ...scheduleDraft, enabled: true, threadMode: "continue" };
+    await ui.send(reference, 2, "scheduledTasks.upsert", { ...draft, runtimeMode });
+    assert.equal((await ui.rpcReply(2)).exit._tag, "Success");
+    await ui.send(reference, 3, "scheduledTasks.upsert", { ...draft, runtimeMode: "full-access" });
+    assert.equal((await ui.rpcReply(3)).exit._tag, "Failure");
+    assert.deepEqual(denials, [["scheduledTasks.upsert", "invalid_input"]]);
+    assert.deepEqual(writes, [runtimeCeiling]);
+  });
+}
+
 const scheduleWrites: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
   ["scheduledTasks.upsert", scheduleDraft],
   ["scheduledTasks.upsert", { ...scheduleDraft, id: "task-own" }],

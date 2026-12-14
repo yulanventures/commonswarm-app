@@ -14,6 +14,7 @@
  * - A terminal interaction, or a browser or device-code interaction without a safe URL, fails
  *   the flow closed instead of being offered.
  */
+import { isRuntimeMode } from "../engine-adapter/types.js";
 import {
   BUILTIN_LOCAL_PROVIDER_IDS, isBuiltinLocalProviderId, sanitizeProviderAuthUrl,
   type BuiltinLocalProviderId,
@@ -1017,13 +1018,19 @@ export function stockHostProviderSettingsUpdate(raw: unknown): StockHostProvider
  * Returns null when the policy allows no built-in driver. The upstream schema cannot express an
  * empty allowlist (absent means every driver), so the caller must then withhold the scope too.
  */
-export function stockManagedPolicySummary(allowedProviders: readonly string[]): StockRecord | null {
+export function stockManagedPolicySummary(
+  allowedProviders: readonly string[],
+  maxRuntimeMode?: StockBinding["runtimeCeiling"],
+): StockRecord | null {
   const drivers = stockAllowedProviderDrivers(allowedProviders);
   if (drivers.length === 0) return null;
+  const ceiling = isRuntimeMode(maxRuntimeMode) ? maxRuntimeMode : "approval-required";
   return {
     organization: "CommonSwarm",
     lockedSettings: ["providerInstances", "mcpServers"],
     limits: {
+      maxRuntimeMode: ceiling,
+      webhookTasks: false,
       providers: {
         allowedDrivers: drivers,
         lockedInstanceFields: Object.fromEntries(drivers.map((driver) => [driver, [

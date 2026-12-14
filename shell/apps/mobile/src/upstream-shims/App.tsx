@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { StatusBar } from "react-native";
+import { ActivityIndicator, StatusBar, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -70,7 +70,11 @@ function AppContent() {
             <StatusBar
               barStyle={themeAppearance === "dark" ? "light-content" : "dark-content"}
             />
-            {ready && !signedIn ? (
+            {!ready ? (
+              <View style={{ flex: 1, backgroundColor: "#0b0c0f", justifyContent: "center" }}>
+                <ActivityIndicator color="#d6f25c" />
+              </View>
+            ) : !signedIn ? (
               <ConnectOnboardingRouteScreen />
             ) : (
               <NativeLayoutMetricsProvider>

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { transformSync } from "esbuild";
 // @ts-expect-error plain ESM scripts without type declarations
 import { applyBrandRewrites, compileBrandRewriteRules } from "../scripts/brand-rewrites.mjs";
 // @ts-expect-error plain ESM scripts without type declarations
@@ -243,6 +245,51 @@ test("built output: the capture harness is opt-in, the build runs the output che
 
   const viteConfig = readFileSync(join(WEB, "vite.config.ts"), "utf8");
   assert.match(viteConfig, /process\.env\.SHELL_CAPTURE === "1"/);
+});
+
+test("binding a scheduled task uses the root checkout and unbinding restores worktree creation", () => {
+  const resolveId = upstreamOverlayPlugin(SHELL_ROOT, { stockEntry: true }).resolveId as
+    (source: string, importer: string) => string | null;
+  const dialog = join(WEB, "upstream/src/components/settings/ScheduledTasksSettings.tsx");
+  const shim = resolveId("./scheduledTasksSettings.logic", dialog);
+  assert.equal(shim, join(WEB, "src/upstream-shims/components/settings/scheduledTasksSettings.logic.ts"));
+
+  // Exercise both modules through the stock overlay. Only schema and translation
+  // initializers run outside the draft functions in this Node fixture.
+  function load(file: string) {
+    const { code } = transformSync(readFileSync(file, "utf8"), { loader: "ts", format: "cjs" });
+    const module = { exports: {} as {
+      moveDraftToThread: (draft: object, thread: object) => object;
+      unbindDraftFromThread: (draft: object) => object;
+    } };
+    const requireModule = (source: string): unknown => {
+      if (source.startsWith("~upstream/")) {
+        const stock = resolveId(source, file);
+        assert.equal(stock, join(WEB, "upstream/src/components/settings/scheduledTasksSettings.logic.ts"));
+        return load(stock);
+      }
+      if (source === "effect/Schema") return { decodeUnknownOption: () => () => {} };
+      if (source === "gt-react") return { msg: () => () => "" };
+      return {};
+    };
+    runInNewContext(code, { module, require: requireModule }, { filename: file });
+    return module.exports;
+  }
+
+  const { moveDraftToThread, unbindDraftFromThread } = load(shim);
+  const thread = { id: "thread-a", projectId: "project-a" };
+  for (const workspaceMode of ["worktree", "existing_worktree"]) {
+    const bound = moveDraftToThread({
+      workspaceMode, threadMode: "new_thread", baseRef: "main", existingWorktreePath: "/old",
+    }, thread);
+    assert.deepEqual({ ...bound }, {
+      threadId: thread.id, projectId: thread.projectId, threadMode: "continue",
+      workspaceMode: "root", baseRef: "", existingWorktreePath: "",
+    });
+    assert.deepEqual({ ...unbindDraftFromThread(bound) }, {
+      ...bound, threadId: "", workspaceMode: "worktree", startFromOrigin: true,
+    });
+  }
 });
 
 test("fork boundary: wrapped manifest class hash-checks stock originals, requires wrapper shims, and rejects overlaps", (t) => {

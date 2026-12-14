@@ -433,11 +433,13 @@ test("Slice 2 authored files enforce zero node:*, zero Buffer, zero raw fetch/We
   const slice2Files = [
     "apps/mobile/src/lib/mobile-markdown.ts",
     "apps/mobile/src/lib/mobile-surfaces-model.ts",
+    "apps/mobile/src/lib/mobile-inbox.ts",
     "apps/mobile/src/lib/mobile-composer-send.ts",
     "apps/mobile/src/lib/mobile-composer-drafts.ts",
     "apps/mobile/src/lib/trust-reset-confirmation.ts",
     "apps/mobile/src/lib/mobile-stock-directory.ts",
     "apps/mobile/src/surfaces/MobileChannelsView.tsx",
+    "apps/mobile/src/surfaces/MobileWorkspaceHome.tsx",
     "apps/mobile/src/surfaces/MobileWaitingView.tsx",
     "apps/mobile/src/surfaces/MobileBrainFilesView.tsx",
     "apps/mobile/src/upstream-shims/_modules/mobile-optional-stubs.tsx",

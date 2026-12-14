@@ -2390,7 +2390,6 @@
     "apps/web/src/components/settings/providerDriverMeta.ts": "3b7f0ff6bb25980e4581a1a4d59e2e907f158b84",
     "apps/web/src/components/settings/providerSignInRouting.ts": "5f70022261832106f7cf41343c442e01065ff598",
     "apps/web/src/components/settings/providerStatus.ts": "e368ad39b86cce97d616b8140b37ecd0b67445fc",
-    "apps/web/src/components/settings/scheduledTasksSettings.logic.ts": "c3998572f44a5f575f55aaa8894127e208d44648",
     "apps/web/src/components/settings/scopedSettings.ts": "55d12486dd4d2f20cc88e6e3fcca31d04c129184",
     "apps/web/src/components/settings/settingsLayout.tsx": "5d8f1da545e19bfd0c8d8d05a27eab09c918de4e",
     "apps/web/src/components/settings/settingsScope.ts": "aa52849814df9a244085b16e5a9fd8faa5d786a8",
@@ -3566,6 +3565,10 @@
     "apps/web/src/components/files/archiveImageUrl.ts": {
       "upstreamBlob": "25b055e5210c3cacbacc9470cb0948afb44076c9",
       "why": "Give local PDF previews an application/pdf blob before the native frame can navigate to the object URL."
+    },
+    "apps/web/src/components/settings/scheduledTasksSettings.logic.ts": {
+      "upstreamBlob": "c3998572f44a5f575f55aaa8894127e208d44648",
+      "why": "Use the root checkout when binding a scheduled task to a thread."
     },
     "apps/web/src/components/settings/SettingsScopeSentence.tsx": {
       "upstreamBlob": "a7705a65ce819b2475d2db6225637b8e8a6e9433",

@@ -625,7 +625,7 @@ export class MobileHost {
     this.assertStillCurrent(pinned);
     this.accounts.setActiveWorkspace(workspaceId, { expectedContext: pinned });
     if (workspaceId !== null) {
-      await this.controller.selectWorkspace(workspaceId);
+      await this.controller.selectWorkspace(workspaceId, { directoryFirst: true });
     }
     return this.getAuthStateSnapshot();
   }

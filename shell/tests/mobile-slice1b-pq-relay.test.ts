@@ -2,6 +2,8 @@
  * Mobile Slice 1B security, CryptoKit PQ parity, fail-closed transport, and live
  * `account_auto` PQ E2EE v2 remote-stock hydration test suite.
  */
+import { threadDestination } from "../apps/mobile/src/lib/mobile-inbox.ts";
+import type { MobileStockDirectoryStatus } from "../apps/mobile/src/lib/mobile-stock-directory.ts";
 import { testAuthorizeBuilder, testOAuthRedirect } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import {
@@ -1075,6 +1077,14 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
   assert.ok(rpcReply.includes("thread-stock-1"));
   assert.ok(wireFramesCount >= 4, "expected encrypted v2 handshake + application frames on wire");
 
+  const status = lastStatus as MobileStockDirectoryStatus;
+  const binding = status.threads[0]!;
+  assert.equal(binding.threadId, "thread-stock-1");
+  assert.deepEqual(threadDestination(binding, status.scopeKey, status, registry.remoteStockEnvironments()), {
+    environmentId: env.id,
+    threadId: "thread-stock-1",
+  });
+
   // 6. Workspace switch synchronously disposes active remote stock relays and closes open stockSocket!
   let wsClosed = false;
   ws.addEventListener("close", () => {
@@ -1082,6 +1092,7 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
   });
   await host.selectWorkspace(WORKSPACE_B);
   assert.deepEqual(registry.remoteStockEnvironments(), []);
+  assert.equal(threadDestination(binding, status.scopeKey, status, registry.remoteStockEnvironments()), null);
   assert.equal(wsClosed, true, "workspace switch must synchronously close active stockSocket");
   assert.ok(
     activeSockets.every((s) => s.readyState === 3),

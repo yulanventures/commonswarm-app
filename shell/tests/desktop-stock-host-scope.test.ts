@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ManagedPolicySummary } from "../packages/upstream-orchestration/src/generated/contracts/managedPolicy.ts";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -664,7 +665,10 @@ test("host-scoped registration reaches connected state with synthetic empty shel
   assert.deepEqual(configEvent.config.settings.projectSettingsOverrides, {});
   assert.equal(configEvent.config.settings.enableProviderUpdateChecks, true);
   assert.deepEqual(configEvent.config.providers.map((p: { instanceId: string }) => p.instanceId), ["codex", "claudeAgent"]);
-  assert.deepEqual(configEvent.config.managedPolicy.limits.providers.allowedDrivers, ["antigravity", "claudeAgent", "codex"]);
+  const policy = strict(ManagedPolicySummary)(configEvent.config.managedPolicy);
+  assert.equal(policy.limits.maxRuntimeMode, "approval-required");
+  assert.equal(policy.limits.webhookTasks, false);
+  assert.deepEqual(policy.limits.providers.allowedDrivers, ["antigravity", "claudeAgent", "codex"]);
 
   assert.equal((await ui.sendRpc(reference, 3, "server.getConfig", {})).ok, true);
   await host.succeed("3", rawConfig([rawProvider("codex")]));

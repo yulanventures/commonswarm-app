@@ -11,6 +11,7 @@
  *   generation, aborts in-flight directory polls, disposes ALL active remote stock relays via
  *   `releaseRemoteStock()`, clears registrations, and drops any late callbacks.
  */
+import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
 import type { PinnedAccountContext } from "../../../../packages/contracts/src/index.ts";
 import {
   createStockAutoPairingCoordinator,
@@ -42,7 +43,16 @@ export interface MobileHostDirectoryDeviceSummary {
   readonly channelWakeOnlyBindings: number;
 }
 
+/** Public navigation coordinates only. Never hand a credential or pairing config to a row. */
+export interface MobileThreadBinding {
+  readonly principalId: string;
+  readonly deviceId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+}
+
 export interface MobileStockDirectoryStatus {
+  readonly threads: readonly MobileThreadBinding[];
   readonly scopeKey: string | null;
   readonly keyStatus: EnsureOwnerKeyResult["kind"] | null;
   readonly hostCount: number;
@@ -52,6 +62,7 @@ export interface MobileStockDirectoryStatus {
 }
 
 export const EMPTY_MOBILE_STOCK_DIRECTORY_STATUS: MobileStockDirectoryStatus = Object.freeze({
+  threads: Object.freeze([]),
   scopeKey: null,
   keyStatus: null,
   hostCount: 0,
@@ -252,6 +263,7 @@ export function startMobileStockDirectory(
           }
           emitStatus({
             scopeKey: nextKey,
+            threads: [],
             keyStatus: null,
             hostCount: 0,
             pairedCount: 0,
@@ -279,6 +291,7 @@ export function startMobileStockDirectory(
             .map((d) => [d.deviceId, d] as const),
         );
 
+        const threads: MobileThreadBinding[] = [];
         const targets: StockHostTarget[] = [];
         for (const binding of result.directory.bindings) {
           if (
@@ -292,6 +305,13 @@ export function startMobileStockDirectory(
           }
           const device = devicesById.get(binding.deviceId);
           if (!device || device.deviceGeneration !== binding.deviceGeneration) continue;
+          // Keep the seat visible during pairing, without opening a parallel chat.
+          threads.push({
+            principalId: binding.principalId,
+            deviceId: device.deviceId,
+            environmentId: remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, device.deviceGeneration),
+            threadId: binding.engineThreadId,
+          });
           const config: RelayE2eeV2ClientConfig | undefined = synced.pairedConfigsByDeviceId.get(
             device.deviceId,
           );
@@ -357,6 +377,7 @@ export function startMobileStockDirectory(
           );
         emitStatus({
           scopeKey: nextKey,
+          threads: Object.freeze(threads),
           keyStatus: synced.keyStatus?.kind ?? null,
           hostCount: devicesById.size,
           pairedCount: targets.length,

@@ -300,9 +300,13 @@ export class DesktopSeatAccess {
     try {
       const { root, accounts, connection, target } = this.options;
       const { account, identity, assertCurrent, liveBindings } = this.ownerContext();
+      let cancelled = false;
       const assertProceed = () => {
         assertCurrent();
-        if (shouldProceed && !shouldProceed()) throw new SeatNotEnabled();
+        if (shouldProceed && !shouldProceed()) {
+          cancelled = true;
+          throw new SeatNotEnabled();
+        }
       };
       assertProceed();
       const revoke = this.revoker(account, identity.ownerUserId);
@@ -337,8 +341,12 @@ export class DesktopSeatAccess {
           if (!await stillBound()) throw new SeatAccessRefused("binding_unavailable");
           assertProceed();
         }
+        let createdByCall = false;
+        let mintedByCall = false;
+        const ownedByCall = () => createdByCall || mintedByCall;
         if (issue) {
           const created = await mkdir(dir, { mode: 0o700, recursive: true });
+          createdByCall = Boolean(created);
           if (created) await writeSecureJsonFile(markerPath, ownership(name, binding.workspace_id));
         } else if (await readSecureJsonFileIfPresent(join(dir, CONNECT_PROFILE_FILES.credential), 8192) === null) {
           throw new SeatNotEnabled();
@@ -352,14 +360,25 @@ export class DesktopSeatAccess {
           ...account, workspaceId: binding.workspace_id,
           isCurrent: expected => (expected === undefined || expected === binding.workspace_id) && account.isCurrent(),
         };
+        let installingMint = false;
         let access: SeatAccess;
         try {
           access = await provisionSeatAccess({
-            target, binding, dir, ownerId: identity.ownerUserId, deviceId: identity.deviceId, assertCurrent: assertProceed,
+            target, binding, dir, ownerId: identity.ownerUserId, deviceId: identity.deviceId,
+            assertCurrent: () => {
+              // Let provisioning persist the mint response for retirement before honoring
+              // cancellation. Account and host changes must still prevent installation.
+              if (!installingMint) return assertProceed();
+              installingMint = false;
+              assertCurrent();
+            },
             ownerToken: () => accounts.getValidAccessToken(pinned),
             ...(!issue ? { issue: false as const } : {
-              mint: (commandId: string, command: Record<string, unknown>) =>
-                connection.command(pinned, { commandId, command, workspaceId: binding.workspace_id }),
+              mint: (commandId: string, command: Record<string, unknown>) => {
+                mintedByCall = true;
+                installingMint = true;
+                return connection.command(pinned, { commandId, command, workspaceId: binding.workspace_id });
+              },
             }),
             fetcher: async (url, init) => {
               assertProceed();
@@ -369,17 +388,17 @@ export class DesktopSeatAccess {
             },
           });
         } catch (error) {
-          if (error instanceof SeatNotEnabled && issue && shouldProceed && !shouldProceed() && !await markedOff(dir)) {
-            await this.retire(name, revoke);
-          }
-          throw error;
+          // API clients may wrap a SeatNotEnabled thrown by the fetcher.
+          if (!cancelled) throw error;
+          if (issue && ownedByCall() && !await markedOff(dir)) await this.retire(name, revoke);
+          throw new SeatNotEnabled();
         }
         if (!await stillBound()) {
           await this.retire(name, revoke);
           throw new SeatAccessRefused("binding_unavailable");
         }
         if (shouldProceed && !shouldProceed()) {
-          if (issue && !await markedOff(dir)) await this.retire(name, revoke);
+          if (issue && ownedByCall() && !await markedOff(dir)) await this.retire(name, revoke);
           throw new SeatNotEnabled();
         }
         return access;
